@@ -3,9 +3,31 @@
 A playable **Gran Turismo 7-style time-trial slice** that runs entirely in the browser:
 1 car, 1 circuit, custom tyre physics, procedural engine/tyre/wind audio, PBR graphics.
 
-**Run it:** `python3 -m http.server 8000 --bind 0.0.0.0` → open `http://localhost:8000`
-(or use the Arena live preview). Controls: **WASD** drive, **Space** handbrake/drift,
-**C** camera, **R** reset, **M** mute, **P** pause. Touch controls on mobile.
+**Run it:** `npm start` → `http://localhost:8000` (binds `0.0.0.0`, so the Arena live
+preview works too; no build step, no CDN — Three.js is vendored in `vendor/three/`).
+**Test it:** `npm test` → 22 headless tests, no browser or GPU required.
+
+Controls: **W A S D** drive (hold **W + S** to sit on the 2,800 rpm launch-control bite
+point, release **S** to launch), **Space** handbrake/drift, **C** camera, **R** reset,
+**V** reset camera, **RMB drag** orbit, **F1** debug telemetry, **F2** track debugger,
+**M** mute, **P** pause. Touch controls on coarse-pointer devices.
+
+The full plan, milestone exit criteria and the M0 bug log live in [ROADMAP.md](ROADMAP.md).
+
+```
+src/
+├── main.js              boot + state machine (179 lines)
+├── config/              car.json, track.json, tyres.json — every physics param
+├── engine/
+│   ├── loop.js          120 Hz fixed timestep, RAF render
+│   ├── input.js         keyboard / gamepad / touch
+│   ├── camera.js        spring-damped chase / hood / cockpit
+│   ├── audio.js         procedural engine, intake, turbo, skid, wind
+│   └── physics/vehicle.js   bicycle + Pacejka + launch control (deterministic)
+├── rendering/           scene, car model
+├── track/               spline (+ validation), mesh, debugger
+└── ui/                  HUD, minimap, telemetry
+```
 
 ---
 
@@ -39,13 +61,19 @@ A playable **Gran Turismo 7-style time-trial slice** that runs entirely in the b
   (pitch follows RPM), filtered noise for tyre skid and wind. No audio files needed, and it
   reacts to throttle/RPM/slip in real time.
 
-### What would come next (roadmap)
-1. More cars (handling presets) + car select screen
-2. Multiple tracks + track select, ghost laps
-3. AI opponents / rolling starts
-4. Weather + day/night cycle, headlights
-5. Career mode, licences, tuning shop (the actual GT7 game loop)
-6. Online leaderboards (needs a backend)
+### What comes next (see ROADMAP.md)
 
-Each step is a similar-sized chunk of work to this slice. Steps 1–3 are realistic next
-sessions; step 5–6 is where it stops being a "slice" and starts being a game.
+v1.0 scope is locked to **1 circuit × 1 car × Time Trial → Garage → Race vs 7 AI →
+Results + local leaderboard**.
+
+| Milestone | Status |
+|---|---|
+| **M0** Stabilize & Instrument — split modules, debug HUD, track debugger, launch control, spring camera, 120 Hz loop, 22 tests | ✅ done |
+| **M1** Real Track — Fuji-inspired 4.0 km centreline, sector gates, braking boards, kerbs, off-track slowdown, sector deltas | next |
+| **M2** Tyres & Suspension — per-compound Pacejka tuning, springs/dampers/ARB, tyre temps & wear | |
+| **M3** Powertrain & Audio — firing-order synth rebuild, DCT, limiter stutter, haptics | |
+| **M4** Rendering — clearcoat/flake, CSM shadows, ACES + bloom + contact SSAO | |
+| **M5** Full Game Loop — menu → garage → race → results, IndexedDB leaderboard | |
+
+400 cars and online Sport Mode are explicitly **out** for v1.0 (post-v1.0 roadmap).
+Each milestone ships as its own PR with its exit criteria checked.

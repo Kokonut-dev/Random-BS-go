@@ -1,0 +1,3 @@
+// Usage: node --import ./tests/support/register-three.mjs --test ...
+import { register } from 'node:module';
+register(new URL('./three-hooks.mjs', import.meta.url), import.meta.url);

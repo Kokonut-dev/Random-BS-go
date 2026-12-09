@@ -1,0 +1,13 @@
+{
+  "name": "APEX Club Circuit (M0 debug layout)",
+  "roadWidth": 12.2,
+  "samples": 900,
+  "tension": 0.5,
+  "controlPoints": [
+    [0, -145], [80, -145], [135, -118], [150, -65], [142, 10],
+    [110, 68], [45, 106], [-20, 112], [-80, 95], [-125, 52],
+    [-136, -10], [-120, -68], [-68, -112], [-12, -135]
+  ],
+  "sectors": [0, 300, 600],
+  "note": "M0 keeps the pre-split layout so behaviour is comparable. M1 replaces this with a Fuji-inspired 4.0 km circuit."
+}

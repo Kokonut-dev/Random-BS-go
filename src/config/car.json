@@ -1,0 +1,30 @@
+{
+  "name": "APEX GT3 RWD Coupe",
+  "mass": 1480,
+  "wheelbase": 2.7,
+  "trackWidth": 1.6,
+  "cgHeight": 0.52,
+  "frontWeightRatio": 0.52,
+  "yawInertia": 2150,
+  "wheelRadius": 0.33,
+  "finalDrive": 3.85,
+  "drivetrainEff": 0.96,
+  "brakeBiasFront": 0.62,
+  "mu": 1.42,
+  "pacejka": { "B": 9.5, "C": 1.55, "D": 1.0, "E": 0.72 },
+  "dragCdA": 0.62,
+  "liftClA": 1.1,
+  "rho": 1.2,
+  "g": 9.81,
+  "gearRatios": [0, 3.42, 2.14, 1.56, 1.18, 0.93, 0.76, 0.66],
+  "redline": 8400,
+  "idle": 1050,
+  "shiftUp": 8100,
+  "shiftDown": 3400,
+  "launchBiteRpm": 2800,
+  "torqueCurve": [
+    [1000, 210], [1500, 285], [2000, 360], [2500, 425], [3000, 480],
+    [3500, 525], [4000, 560], [4500, 585], [5000, 600], [5500, 610],
+    [6000, 605], [6500, 590], [7000, 565], [7500, 520], [8000, 460], [8400, 390]
+  ]
+}
