@@ -4,10 +4,67 @@
   "samples": 900,
   "tension": 0.5,
   "controlPoints": [
-    [0, -145], [80, -145], [135, -118], [150, -65], [142, 10],
-    [110, 68], [45, 106], [-20, 112], [-80, 95], [-125, 52],
-    [-136, -10], [-120, -68], [-68, -112], [-12, -135]
+    [
+      0,
+      -145
+    ],
+    [
+      80,
+      -145
+    ],
+    [
+      135,
+      -118
+    ],
+    [
+      150,
+      -65
+    ],
+    [
+      142,
+      10
+    ],
+    [
+      110,
+      68
+    ],
+    [
+      45,
+      106
+    ],
+    [
+      -20,
+      112
+    ],
+    [
+      -80,
+      95
+    ],
+    [
+      -125,
+      52
+    ],
+    [
+      -136,
+      -10
+    ],
+    [
+      -120,
+      -68
+    ],
+    [
+      -70,
+      -118
+    ],
+    [
+      -40,
+      -141
+    ]
   ],
-  "sectors": [0, 300, 600],
-  "note": "M0 keeps the pre-split layout so behaviour is comparable. M1 replaces this with a Fuji-inspired 4.0 km circuit."
+  "sectors": [
+    0,
+    300,
+    600
+  ],
+  "note": "M0 layout, seam corrected. The old final control point [-12,-135] sat only 15.6 m from [0,-145] between ~80 m gaps, so the Catmull-Rom overshoot put a 2 m-radius kink in the lap seam -- undrivable at any speed. Spacing the last point out removes it: min radius is now 40 m. M1 replaces this with a Fuji-inspired 4.0 km circuit."
 }

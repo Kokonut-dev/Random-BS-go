@@ -34,7 +34,8 @@ async function loadConfigs() {
 function placeAtStart() {
   const p = track.pts[0], t = track.tangents[0];
   state.x = p.x; state.z = p.z; state.vx = 0; state.vz = 0;
-  state.heading = Math.atan2(t.x, t.z); state.yawRate = 0; state.steer = 0;
+  // Physics forward is (-sin h, -cos h), so heading points OPPOSITE the tangent.
+  state.heading = Math.atan2(-t.x, -t.z); state.yawRate = 0; state.steer = 0;
   state.rpm = carCfg.idle; state.gear = 1; state.nearestIdx = 0;
   chaseCam.reset(state);
 }
@@ -42,7 +43,7 @@ function placeAtStart() {
 function resetToTrack() {
   const n = track.nearestFull(state.x, state.z);
   state.x = n.pt.x; state.z = n.pt.z; state.vx = 0; state.vz = 0;
-  state.heading = Math.atan2(n.t.x, n.t.z); state.yawRate = 0;
+  state.heading = Math.atan2(-n.t.x, -n.t.z); state.yawRate = 0;
   state.nearestIdx = n.idx;
 }
 
@@ -94,12 +95,19 @@ function render(alpha) {
     carRig.car.position.set(state.x, 0, state.z);
     carRig.car.rotation.y = state.heading;
     const speedFactor = Math.min(1, Math.abs(lastTel.vf) / 30);
-    carRig.bodyG.rotation.z = clamp(-state.steer * speedFactor * 0.18 - state.yawRate * 0.04, -0.16, 0.16);
+    // Body roll: in a right-hand turn (+steer, negative yaw rate in this frame) the car
+    // leans onto its OUTER, left side. Roll is about +Z, so a right turn needs a
+    // NEGATIVE rotation.z (left side down). Both terms here used to have the opposite
+    // sign, so the car leaned into corners like a motorcycle.
+    carRig.bodyG.rotation.z = clamp(state.steer * speedFactor * 0.18 + state.yawRate * 0.04, -0.16, 0.16);
     carRig.bodyG.rotation.x = clamp(-(lastInput.throttle * 0.03 - lastInput.brake * 0.05) - state.longAccel * 0.004, -0.06, 0.06);
     carRig.bodyG.position.y = Math.sin(raceTime * 34) * 0.007 * Math.min(1, Math.abs(lastTel.vf) / 22);
-    const [leftAng, rightAng] = ackermannAngles(state.steer, carCfg);
-    if (carRig.steerPivots[0]) carRig.steerPivots[0].rotation.y = leftAng * 1.35;
-    if (carRig.steerPivots[1]) carRig.steerPivots[1].rotation.y = rightAng * 1.35;
+    // steerPivots[0] is the car's LEFT wheel (built at x=-0.92), [1] the right one.
+    // Model nose is at -Z, so rotation.y = +a swings a wheel toward -X (the car's left).
+    // +steer = driver right = both wheels must point toward +X, i.e. rotation.y < 0.
+    const steerAngles = ackermannAngles(state.steer, carCfg);
+    if (carRig.steerPivots[0]) carRig.steerPivots[0].rotation.y = -steerAngles.left * 1.35;
+    if (carRig.steerPivots[1]) carRig.steerPivots[1].rotation.y = -steerAngles.right * 1.35;
     for (const w of carRig.wheelGroups) w.spinGroup.rotation.x = wheelSpin;
     // Camera
     const speed = Math.hypot(state.vx, state.vz);
@@ -160,7 +168,7 @@ async function init() {
 
     $('startBtn').addEventListener('click', async () => {
       $('loading').textContent = 'WARMING TYRES…';
-      initAudio(); await resumeAudio();
+      initAudio(carCfg); await resumeAudio();
       started = true; lapStartTime = 0; raceTime = 0; lastIdx = 0;
       $('menu').classList.add('off'); $('hud').classList.add('on');
       showMsg('APEX GT', 'TIME TRIAL — BEAT YOUR BEST LAP');

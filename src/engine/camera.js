@@ -35,7 +35,8 @@ class ChaseCamera {
   }
 
   reset(state) {
-    const fwdX = Math.sin(state.heading), fwdZ = Math.cos(state.heading);
+    // Camera frame = physics forward (see update()).
+    const fwdX = -Math.sin(state.heading), fwdZ = -Math.cos(state.heading);
     this.orbitYaw = 0; this.orbitPitch = 0;
     this.posSpring.snap(state.x - fwdX * 9.0, 3.55, state.z - fwdZ * 9.0);
     this.lookSpring.snap(state.x + fwdX * 7.5, 1.15, state.z + fwdZ * 7.5);
@@ -43,8 +44,16 @@ class ChaseCamera {
   }
 
   update(dt, state, track, speed) {
-    const fwdX = Math.sin(state.heading), fwdZ = Math.cos(state.heading);
-    const leftX = -fwdZ, leftZ = fwdX; // left of travel
+    // Camera frame = physics forward (-sin h, -cos h).
+    //
+    // Verified against three.js: a camera sitting at +z looking toward -z projects
+    // world +x to SCREEN RIGHT, and the physics driver-right axis is (cos h, -sin h),
+    // which at h=0 is +x. So the camera looking along the physics forward makes the
+    // driver's right the screen's right. Any other sign mirrors the whole view, which
+    // is exactly the "left/right controls are backwards" report.
+    const fwdX = -Math.sin(state.heading), fwdZ = -Math.cos(state.heading);
+    // Physics lateral frame (see rightAxis in engine/physics/vehicle.js).
+    const rightX = -fwdZ, rightZ = fwdX;
     let tx, ty, tz, lx, ly, lz;
 
     if (this.mode === 0) {
@@ -56,15 +65,22 @@ class ChaseCamera {
       const height = clamp(3.55 + this.orbitPitch * 4.0, 1.4, 8.0);
       tx = state.x + ox * dist; ty = height; tz = state.z + oz * dist;
       // Look-ahead: 0.6 s of travel, biased toward the inside of the upcoming corner.
+      // track.signedCurv is positive for a LEFT turn, so the inside edge is toward
+      // the driver's left, so we step along driver-right with a NEGATIVE amount.
+      // (Previously this used a left vector with an un-negated curvature, pushing the
+      // look point to the OUTSIDE of every corner, which read as "steering backwards".)
       const lookDist = 7.5 + speed * 0.35;
       let latOffset = 0;
       if (track) {
         const aheadSteps = Math.round((speed * 0.6) / track.segLen);
         const aheadIdx = (state.nearestIdx + aheadSteps) % track.samples;
-        latOffset = clamp(track.signedCurv[aheadIdx] * 55, -2.8, 2.8);
+        // signedCurv is positive for a left turn, so the inside of the corner is to
+        // the driver's left => negative along this right vector.
+        const inside = track.signedCurv[aheadIdx] > 0 ? -1 : 1;
+        latOffset = inside * clamp(Math.abs(track.signedCurv[aheadIdx]) * 55, 0, 2.8);
       }
-      lx = state.x + fwdX * lookDist + leftX * latOffset;
-      ly = 1.15; lz = state.z + fwdZ * lookDist + leftZ * latOffset;
+      lx = state.x + fwdX * lookDist + rightX * latOffset;
+      ly = 1.15; lz = state.z + fwdZ * lookDist + rightZ * latOffset;
       this.posSpring.k = 28; this.posSpring.c = 12;
     } else if (this.mode === 1) {
       tx = state.x + fwdX * 0.35; ty = 1.08; tz = state.z + fwdZ * 0.35;

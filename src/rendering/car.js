@@ -2,9 +2,15 @@
 
 import * as THREE from 'three';
 
+// `car.rotation.y = heading` must point the nose along the physics forward vector
+// (-sin h, -cos h). The parts below are authored nose-at--Z, and rotating (0,0,-1) by
+// +h about Y gives exactly (-sin h, -cos h), so no extra offset is needed.
+const MODEL_YAW_OFFSET = 0;
+
 function buildCar(scene) {
   const car = new THREE.Group();
   const bodyG = new THREE.Group(); car.add(bodyG);
+  bodyG.rotation.y = MODEL_YAW_OFFSET;
   const wheelGroups = [];
   const steerPivots = [];
 

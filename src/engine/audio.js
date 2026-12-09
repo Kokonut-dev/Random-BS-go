@@ -1,57 +1,147 @@
-// Procedural audio — 5-harmonic engine + intake/turbo/skid/wind (ported from the monolith).
-// M3 rebuilds this mix; M0 keeps the sound identical so the split changes nothing audible.
+// Procedural engine audio built from actual cylinder firing events, not a stack of
+// detuned oscillators.
+//
+// Why: the old mix ran five free-running oscillators at fixed harmonic multiples of
+// rpm. That produces a steady synth tone with no relationship to *when* each cylinder
+// fires, so it cannot burble, and it is the main reason the engine sounded synthetic.
+//
+// Now every pop in `firing.popSchedule()` becomes a real audio pulse: a short
+// combustion "thump" (lowpassed noise + low sine body) routed to the exhaust bank it
+// belongs to. Because the cross-plane V8 fires on an uneven 90/180 degree pattern,
+// the resulting mix has the correct uneven lope at idle and the correct howl at
+// redline *by construction*, rather than being approximated by a static spectrum.
+//
+// Layers:
+//   exhaust  - per-pop combustion pulses, split left/right bank, through a shared
+//              exhaust resonator (bandpass) + lowpass that opens with load
+//   intake   - filtered noise + a resonant peak that tracks throttle
+//   turbo    - spool whistle (rpm/load driven), only above threshold
+//   skid     - tyre slip noise, bandpass driven by rear slip angle
+//   wind     - highpass noise driven by speed
+//   limiter  - hard ignition cut stutter at the rev limit
 
-let AC = null, muted = false, engGroup = null, limiterActive = false, lastThud = 0;
+import {
+  firingConfig, popsPerSecond, fundamentalHz, exhaustHarmonics, limiterCut,
+} from './audio/firing.js';
 
-function initAudio() {
+let AC = null, muted = false, eng = null, limiterActive = false, lastThud = 0;
+
+function initAudio(carCfg = {}) {
   if (AC) return AC;
   AC = new (window.AudioContext || window.webkitAudioContext)();
-  const master = AC.createGain(); master.gain.value = 0.78; master.connect(AC.destination);
+  if (!AC) return null;
 
-  const exhaustFilter = AC.createBiquadFilter();
-  exhaustFilter.type = 'lowpass'; exhaustFilter.frequency.value = 1600; exhaustFilter.Q.value = 0.8;
-  const masterEngGain = AC.createGain(); masterEngGain.gain.value = 0;
-  exhaustFilter.connect(masterEngGain); masterEngGain.connect(master);
+  const master = AC.createGain();
+  master.gain.value = 0.75;
+  master.connect(AC.destination);
 
-  const harmonics = [];
-  const mults = [1, 2, 1.5, 3, 0.5];
-  const types = ['sawtooth', 'sawtooth', 'triangle', 'square', 'sine'];
-  const baseGains = [0.26, 0.18, 0.14, 0.10, 0.12];
-  for (let i = 0; i < 5; i++) {
-    const o = AC.createOscillator(); o.type = types[i]; o.frequency.value = 80;
-    const g = AC.createGain(); g.gain.value = 0;
-    const f = AC.createBiquadFilter(); f.type = 'peaking'; f.frequency.value = 180 + i * 420; f.Q.value = 1.1; f.gain.value = (i === 4 ? -4 : 2);
-    o.connect(g); g.connect(f); f.connect(exhaustFilter);
-    o.start(); harmonics.push({ o, g, f, mult: mults[i], base: baseGains[i] });
+  // A gentle limiter on the sum so stacked pops never clip.
+  const comp = AC.createDynamicsCompressor();
+  comp.threshold.value = -8; comp.knee.value = 6; comp.ratio.value = 6;
+  comp.attack.value = 0.003; comp.release.value = 0.12;
+  comp.connect(master);
+
+  // Shared exhaust body: the whole pipe resonates, so both banks share this.
+  const exhaustRes = AC.createBiquadFilter();
+  exhaustRes.type = 'bandpass';
+  exhaustRes.frequency.value = 220;
+  exhaustRes.Q.value = 1.1;
+  const exhaustLP = AC.createBiquadFilter();
+  exhaustLP.type = 'lowpass';
+  exhaustLP.frequency.value = 1600;
+  exhaustLP.Q.value = 0.7;
+  const exhaustGain = AC.createGain();
+  exhaustGain.gain.value = 0.9;
+  exhaustRes.connect(exhaustLP);
+  exhaustLP.connect(exhaustGain);
+  exhaustGain.connect(comp);
+
+  // Per-bank routing so the burble is spatial.
+  const bank = [0, 1].map((i) => {
+    const pan = AC.createStereoPanner ? AC.createStereoPanner() : null;
+    if (pan) pan.pan.value = i === 0 ? -0.18 : 0.18;
+    const g = AC.createGain();
+    g.gain.value = 1;
+    if (pan) { g.connect(pan); pan.connect(exhaustRes); } else { g.connect(exhaustRes); }
+    return { g, pan };
+  });
+
+  // Noise source shared by every combustion pulse; each pop gates its own copy.
+  const noiseBuf = AC.createBuffer(1, Math.floor(AC.sampleRate * 2), AC.sampleRate);
+  const nd = noiseBuf.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+
+  // Combustion pulse voice: bandpassed noise burst + low sine body.
+  function makePopVoice() {
+    const src = AC.createBufferSource();
+    src.buffer = noiseBuf; src.loop = true;
+    const bp = AC.createBiquadFilter();
+    bp.type = 'bandpass'; bp.frequency.value = 180; bp.Q.value = 1.4;
+    const srcGain = AC.createGain(); srcGain.gain.value = 0;
+    src.connect(bp); bp.connect(srcGain);
+    const body = AC.createOscillator();
+    body.type = 'sine'; body.frequency.value = 60;
+    const bodyGain = AC.createGain(); bodyGain.gain.value = 0;
+    body.connect(bodyGain);
+    src.start(); body.start();
+    return { src, bp, srcGain, body, bodyGain, free: true };
   }
+  // A V8 at 8,400 rpm fires 560 pops/second, and each pulse rings for ~90 ms, so a
+  // fixed pool has to be big enough (or pulses get dropped and the top end goes
+  // silent -- which is exactly what happened with the first 28-voice pool).
+  const voices = [];
+  for (let i = 0; i < 96; i++) voices.push(makePopVoice());
 
-  const intakeFilter = AC.createBiquadFilter();
-  intakeFilter.type = 'bandpass'; intakeFilter.frequency.value = 900; intakeFilter.Q.value = 1.2;
+  // Intake: noise through a resonant bandpass that tracks throttle.
+  const intakeSrc = AC.createBufferSource();
+  intakeSrc.buffer = noiseBuf; intakeSrc.loop = true;
+  const intakeBP = AC.createBiquadFilter();
+  intakeBP.type = 'bandpass'; intakeBP.frequency.value = 900; intakeBP.Q.value = 3.2;
   const intakeGain = AC.createGain(); intakeGain.gain.value = 0;
-  intakeFilter.connect(intakeGain); intakeGain.connect(master);
+  intakeSrc.connect(intakeBP); intakeBP.connect(intakeGain); intakeGain.connect(comp);
+  intakeSrc.start();
 
-  const turboOsc = AC.createOscillator(); turboOsc.type = 'sine'; turboOsc.frequency.value = 4200;
+  // Turbo spool whistle.
+  const turboOsc = AC.createOscillator();
+  turboOsc.type = 'sine'; turboOsc.frequency.value = 4200;
   const turboGain = AC.createGain(); turboGain.gain.value = 0;
-  turboOsc.connect(turboGain); turboGain.connect(master); turboOsc.start();
+  turboOsc.connect(turboGain); turboGain.connect(comp); turboOsc.start();
 
-  const buf = AC.createBuffer(1, AC.sampleRate * 2, AC.sampleRate);
-  const d = buf.getChannelData(0);
-  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
-  function mkNoise(type, freq, q) {
-    const src = AC.createBufferSource(); src.buffer = buf; src.loop = true;
-    const f2 = AC.createBiquadFilter(); f2.type = type; f2.frequency.value = freq; f2.Q.value = q;
-    const g = AC.createGain(); g.gain.value = 0;
-    src.connect(f2); f2.connect(g); g.connect(master); src.start();
-    return { src, f: f2, g };
-  }
-  const skid = mkNoise('bandpass', 1100, 1.4);
-  const wind = mkNoise('highpass', 420, 0.8);
+  // Tyre skid.
+  const skidSrc = AC.createBufferSource();
+  skidSrc.buffer = noiseBuf; skidSrc.loop = true;
+  const skidBP = AC.createBiquadFilter();
+  skidBP.type = 'bandpass'; skidBP.frequency.value = 1150; skidBP.Q.value = 1.6;
+  const skidGain = AC.createGain(); skidGain.gain.value = 0;
+  skidSrc.connect(skidBP); skidBP.connect(skidGain); skidGain.connect(comp);
+  skidSrc.start();
 
-  const lfo = AC.createOscillator(); lfo.type = 'square'; lfo.frequency.value = 22;
-  const lfoGain = AC.createGain(); lfoGain.gain.value = 0;
-  lfo.connect(lfoGain); lfo.start();
+  // Wind.
+  const windSrc = AC.createBufferSource();
+  windSrc.buffer = noiseBuf; windSrc.loop = true;
+  const windHP = AC.createBiquadFilter();
+  windHP.type = 'highpass'; windHP.frequency.value = 420; windHP.Q.value = 0.7;
+  const windGain = AC.createGain(); windGain.gain.value = 0;
+  windSrc.connect(windHP); windHP.connect(windGain); windGain.connect(comp);
+  windSrc.start();
 
-  engGroup = { master, exhaustFilter, masterEngGain, harmonics, intakeFilter, intakeGain, turboOsc, turboGain, skid, wind, lfo, lfoGain };
+  eng = {
+    master, comp, exhaustRes, exhaustLP, exhaustGain, bank, voices,
+    intakeBP, intakeGain, turboOsc, turboGain, skidBP, skidGain, windHP, windGain,
+    cfg: {
+      layout: carCfg.layout || 'crossplane',
+      redline: carCfg.redline || 8400,
+      idle: carCfg.idle || 1050,
+    },
+    noiseBuf,
+    // Pulse train state: the next pop is scheduled on the audio clock and the firing
+    // order index cycles 1-8-7-2-6-5-4-3 continuously.
+    nextPopTime: AC.currentTime,
+    popIndex: 0,
+    // car.json keeps the engine block under `engine`; reading carCfg.layout here
+    // silently fell back to the defaults, so the configured firing order never applied.
+    fc: firingConfig(carCfg.engine || {}),
+  };
   return AC;
 }
 
@@ -60,78 +150,162 @@ function setMuted(m) {
   if (AC) { if (m) AC.suspend(); else AC.resume(); }
 }
 function isMuted() { return muted; }
-async function resumeAudio() { if (AC) { try { await AC.resume(); } catch (e) { /* ignore */ } } }
+async function resumeAudio() { if (AC) { try { await AC.resume(); } catch { /* ignore */ } } }
 
 function thud() {
-  if (!AC || muted) return;
+  if (!AC || muted || !eng) return;
   const n = performance.now();
   if (n - lastThud < 140) return;
   lastThud = n;
-  const o = AC.createOscillator(), g = AC.createGain(), f = AC.createBiquadFilter();
-  f.type = 'bandpass'; f.frequency.value = 180; f.Q.value = 0.9;
-  o.type = 'sine'; o.frequency.value = 85;
-  g.gain.setValueAtTime(0.5, AC.currentTime);
-  g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + 0.22);
-  o.connect(f); f.connect(g); g.connect(AC.destination);
-  o.start(); o.stop(AC.currentTime + 0.24);
+  const t = AC.currentTime;
+  const src = AC.createBufferSource(); src.buffer = eng.noiseBuf;
+  const bp = AC.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 190; bp.Q.value = 1.1;
+  const g = AC.createGain();
+  g.gain.setValueAtTime(0.5, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+  src.connect(bp); bp.connect(g); g.connect(eng.comp);
+  src.start(t); src.stop(t + 0.24);
 }
 
 function shiftSound() {
-  if (!AC || muted) return;
-  const o = AC.createOscillator(), g = AC.createGain();
-  o.type = 'sine'; o.frequency.value = 120;
-  o.frequency.exponentialRampToValueAtTime(40, AC.currentTime + 0.12);
-  g.gain.setValueAtTime(0.32, AC.currentTime);
-  g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + 0.18);
-  o.connect(g); g.connect(AC.destination);
-  o.start(); o.stop(AC.currentTime + 0.2);
+  if (!AC || muted || !eng) return;
+  const t = AC.currentTime;
+  const o = AC.createOscillator(); o.type = 'triangle'; o.frequency.value = 140;
+  o.frequency.exponentialRampToValueAtTime(45, t + 0.12);
+  const g = AC.createGain();
+  g.gain.setValueAtTime(0.22, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+  o.connect(g); g.connect(eng.comp);
+  o.start(t); o.stop(t + 0.2);
 }
 
+/**
+ * Fire one combustion pulse into a bank: a noise burst (the "chuff") plus a low
+ * sine body (the "thump"). Short and sharp so fast firing rates stay separated.
+ */
+function firePop(at, bankIdx, gain, rpm, throttle) {
+  const voice = claimVoice(at);
+  if (!voice) return;
+  const rpmN = Math.min(1, rpm / eng.cfg.redline);
+  const dur = 0.055 + 0.045 * (1 - rpmN);
+
+  // Combustion noise band rises with rpm: a lazy chuff at idle, a crack at redline.
+  const bandHz = 140 + rpmN * 900 + throttle * 140;
+  voice.bp.frequency.setValueAtTime(bandHz, at);
+  voice.bp.Q.setValueAtTime(1.2 + rpmN * 0.9, at);
+  voice.srcGain.gain.setValueAtTime(0, at);
+  voice.srcGain.gain.linearRampToValueAtTime(gain * (0.55 + 0.45 * throttle), at + 0.004);
+  voice.srcGain.gain.exponentialRampToValueAtTime(0.0008, at + dur);
+
+  // Cylinder-pressure thump an octave below the firing frequency.
+  const bodyHz = Math.max(45, fundamentalHz(rpm) * 0.5);
+  voice.body.frequency.setValueAtTime(bodyHz, at);
+  voice.bodyGain.gain.setValueAtTime(0, at);
+  voice.bodyGain.gain.linearRampToValueAtTime(gain * 0.42, at + 0.006);
+  voice.bodyGain.gain.exponentialRampToValueAtTime(0.0008, at + dur * 1.35);
+
+  voice.srcGain.connect(eng.bank[bankIdx].g);
+  voice.bodyGain.connect(eng.bank[bankIdx].g);
+  voice.freeAt = at + dur * 1.6;
+}
+
+/**
+ * Find a voice that is free on the AUDIO clock. Using setTimeout to recycle voices
+ * (the original approach) cannot keep up: at 8,400 rpm a pop lands every 1.8 ms,
+ * far faster than a 90 ms tail, so the pool drains and the engine goes quiet at
+ * exactly the moment it should be screaming.
+ */
+function claimVoice(now) {
+  for (const v of eng.voices) {
+    if (v.free || now >= v.freeAt) {
+      v.free = false;
+      return v;
+    }
+  }
+  // Pool exhausted: steal the voice that has been ringing longest so we never
+  // silently drop a combustion event.
+  let oldest = eng.voices[0];
+  for (const v of eng.voices) if (v.freeAt < oldest.freeAt) oldest = v;
+  return oldest;
+}
+
+/**
+ * Drive the whole mix. Called once per rendered frame.
+ * `dt` is real seconds; pops are scheduled against the audio clock.
+ */
 function updateAudio(dt, vf, vl, throttle, alphaR, rpm, redline, idle) {
-  if (!AC || muted || !engGroup) return;
+  if (!AC || muted || !eng) return;
   const t = AC.currentTime;
-  const rpmN = (rpm - idle) / (redline - idle);
-  const f0 = rpm / 60 * 4; // V8 firing frequency
-  const limiter = rpm > redline - 220;
-  if (limiter && !limiterActive) {
-    limiterActive = true;
-    engGroup.lfo.frequency.setValueAtTime(18, t);
-    engGroup.lfoGain.gain.setTargetAtTime(0.5, t, 0.05);
-  } else if (!limiter && limiterActive) {
-    limiterActive = false;
-    engGroup.lfoGain.gain.setTargetAtTime(0, t, 0.05);
+  const thr = Math.min(1, Math.max(0, throttle));
+  const rpmN = Math.min(1, Math.max(0, (rpm - idle) / (redline - idle)));
+  const cfg = eng.cfg;
+  cfg.redline = redline || cfg.redline;
+  cfg.idle = idle || cfg.idle;
+
+  // ---- ignition cut at the limiter
+  const limiterNow = rpm > redline - 120;
+  const cut = limiterCut(rpm, redline, t);
+  if (limiterNow && !limiterActive) limiterActive = true;
+  if (!limiterNow && limiterActive) limiterActive = false;
+
+  // ---- schedule individual cylinder firing events
+  //
+  // A four-stroke V8 fires every 90 crank degrees, so the pulse interval is simply
+  // 1 / (rpm/60*4) seconds. We keep a cursor on the audio clock and emit every pop
+  // that lands inside the lookahead window, cycling the real firing order. Driving
+  // the schedule off the audio clock (rather than accumulating per frame) keeps the
+  // pop rate exactly equal to rpm/60*4 with no drift, dropped events or double fires.
+  if (cut > 0) {
+    const fc = eng.fc;
+    const rate = popsPerSecond(rpm);
+    if (rate > 0.5) {
+      const interval = 1 / rate;
+      const horizon = AC.currentTime + 0.03;   // 30 ms lookahead
+      let guard = 0;
+      // Resync if the cursor drifted out of the lookahead either way: far behind
+      // (tab switch, would flood) or far ahead (audio clock reset or suspend/resume,
+      // which would otherwise leave the engine silent until the clock caught up).
+      if (eng.nextPopTime < AC.currentTime - 0.25 || eng.nextPopTime > AC.currentTime + 0.25) {
+        eng.nextPopTime = AC.currentTime;
+      }
+      while (eng.nextPopTime < horizon && guard++ < 64) {
+        const i = eng.popIndex % 8;
+        firePop(eng.nextPopTime, fc.banks[i], fc.gains[i], rpm, thr);
+        eng.popIndex = (eng.popIndex + 1) % 8;
+        eng.nextPopTime += interval;
+      }
+    } else {
+      eng.nextPopTime = AC.currentTime;
+    }
   }
 
-  engGroup.harmonics.forEach((h, i) => {
-    h.o.frequency.setTargetAtTime(f0 * h.mult, t, 0.02);
-    let gain = h.base;
-    if (i === 4) gain *= (1.2 - rpmN * 0.9) * (0.6 + throttle * 0.6);
-    else if (i === 2) gain *= (0.5 + rpmN * 0.7 + throttle * 0.3);
-    else gain *= (0.55 + rpmN * 0.55 + throttle * 0.25);
-    if (limiter) gain *= (0.65 + 0.35 * Math.sin(performance.now() * 0.045));
-    h.g.gain.setTargetAtTime(gain, t, 0.04);   // GainNode, not an AudioParam: must use .gain
-    h.f.frequency.setTargetAtTime(180 + rpmN * 1800 + i * 180, t, 0.06);
-  });
+  // ---- exhaust resonator tracks the firing frequency
+  const f0 = fundamentalHz(rpm);                 // 4 pops/rev => rpm/60*4
+  const harmonics = exhaustHarmonics(rpm, thr, 8);
+  const energy = harmonics.reduce((a, b) => a + b, 0) / harmonics.length;
+  eng.exhaustRes.frequency.setTargetAtTime(Math.max(80, f0 * 1.6), t, 0.02);
+  eng.exhaustRes.Q.setTargetAtTime(0.9 + rpmN * 1.1, t, 0.05);
+  eng.exhaustLP.frequency.setTargetAtTime(700 + rpmN * 3800 + thr * 1400, t, 0.04);
+  eng.exhaustGain.gain.setTargetAtTime((0.30 + thr * 0.40) * (0.6 + energy * 0.9) * cut, t, 0.03);
+  eng.bank[0].g.gain.setTargetAtTime(1, t, 0.02);
+  eng.bank[1].g.gain.setTargetAtTime(1, t, 0.02);
 
-  engGroup.exhaustFilter.frequency.setTargetAtTime(520 + rpmN * 2400 + throttle * 700, t, 0.05);
-  let engVol = 0.07 + throttle * 0.16 + rpmN * 0.06;
-  if (limiter) engVol *= 0.88;
-  engGroup.masterEngGain.gain.setTargetAtTime(engVol, t, 0.05);
+  // ---- intake: resonant peak rises with rpm, level follows throttle
+  eng.intakeBP.frequency.setTargetAtTime(700 + rpmN * 2600 + thr * 500, t, 0.05);
+  eng.intakeBP.Q.setTargetAtTime(2.4 + thr * 2.2, t, 0.05);
+  eng.intakeGain.gain.setTargetAtTime((0.02 + thr * 0.10) * (0.4 + rpmN * 0.8) * (cut ? 1 : 0.2), t, 0.04);
 
-  engGroup.intakeFilter.frequency.setTargetAtTime(820 + rpmN * 1400 + throttle * 300, t, 0.06);
-  engGroup.intakeGain.gain.setTargetAtTime(throttle * 0.07 * (0.5 + rpmN * 0.7), t, 0.07);
+  // ---- turbo spool
+  const turboAmt = thr > 0.55 && rpmN > 0.42 ? (rpmN - 0.42) * (thr - 0.55) * 3.2 : 0;
+  eng.turboOsc.frequency.setTargetAtTime(3200 + rpmN * 4200, t, 0.05);
+  eng.turboGain.gain.setTargetAtTime(Math.min(0.055, turboAmt * 0.09), t, 0.08);
 
-  const turboRpm = rpmN * 0.7 + throttle * 0.3;
-  engGroup.turboOsc.frequency.setTargetAtTime(3800 + turboRpm * 3200, t, 0.04);
-  const turboG = (throttle > 0.55 && rpmN > 0.45) ? (rpmN - 0.45) * 0.18 * throttle : 0;
-  engGroup.turboGain.gain.setTargetAtTime(turboG, t, 0.05);
-
-  const slipHowl = Math.max(0, Math.abs(alphaR) - 0.18) * 1.35 + Math.max(0, Math.abs(vl) - 2.5) * 0.02;
-  engGroup.skid.g.gain.setTargetAtTime(Math.min(0.22, slipHowl * 0.18), t, 0.04);
-  engGroup.skid.f.frequency.setTargetAtTime(900 + slipHowl * 600, t, 0.04);
-
-  engGroup.wind.g.gain.setTargetAtTime(Math.min(0.14, Math.abs(vf) * 0.0032), t, 0.12);
-  engGroup.wind.f.frequency.setTargetAtTime(420 + Math.abs(vf) * 12, t, 0.08);
+  // ---- tyres + wind
+  const slip = Math.max(0, Math.abs(alphaR) - 0.16);
+  eng.skidBP.frequency.setTargetAtTime(900 + slip * 900, t, 0.04);
+  eng.skidGain.gain.setTargetAtTime(Math.min(0.16, slip * 0.55 + Math.max(0, Math.abs(vl) - 3) * 0.012), t, 0.05);
+  eng.windHP.frequency.setTargetAtTime(380 + Math.abs(vf) * 16, t, 0.08);
+  eng.windGain.gain.setTargetAtTime(Math.min(0.11, Math.abs(vf) * 0.0026), t, 0.1);
 }
 
 export { initAudio, setMuted, isMuted, resumeAudio, thud, shiftSound, updateAudio };

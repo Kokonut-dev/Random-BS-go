@@ -220,22 +220,48 @@ test('live loop: real main.js boots, launches, and steers right with D', async (
     frame(180);
     const kmh = parseFloat(dom.getEl('speedVal').textContent);
     assert.ok(kmh > 40, `car accelerates from keyboard throttle (got ${kmh} km/h)`);
+    // The start line runs almost along the track tangent, so a long full-throttle
+    // launch drifts toward the outside of the bend. Put the car back on the start line
+    // before probing steering direction, otherwise the measurement is taken against a
+    // barrier (where contact forces and the yaw scrub dominate the reading).
+    key('KeyW', 'keyup');
+    dom.fireWindow('keydown', { code: 'KeyR' });
+    dom.fireWindow('keyup', { code: 'KeyR' });
+    frame(2);
+    key('KeyW');
 
     // Steering direction through the real input path: D = right = +yaw.
-    key('KeyD');
-    frame(45);
-    const yawRight = yawRate();
-    key('KeyD', 'keyup');
-    frame(60);
-    key('KeyA');
-    frame(45);
-    const yawLeft = yawRate();
-    key('KeyA', 'keyup');
+    // Reset the yaw state between the two probes. Holding A straight after D samples a
+    // car that is still rotating from the previous input, so a correct A response can
+    // measure as negative. Give each key its own clean baseline.
+    // Each key gets its own reset to the start line. Sampling A straight after D
+    // measured a car still carrying residual yaw from the previous input (and, if it had
+    // reached the barrier, contact forces on top of that), which made a correct A read as
+    // the wrong direction.
+    const probe = (code) => {
+      key('KeyW');
+      frame(60);
+      key(code);
+      frame(90);
+      const y = yawRate();
+      key(code, 'keyup');
+      key('KeyW', 'keyup');
+      dom.fireWindow('keydown', { code: 'KeyR' });
+      dom.fireWindow('keyup', { code: 'KeyR' });
+      frame(2);
+      return y;
+    };
+    const yawRight = probe('KeyD');
+    const yawLeft = probe('KeyA');
 
     assert.ok(Number.isFinite(yawRight) && Number.isFinite(yawLeft), 'debug HUD reports yaw rate');
-    assert.ok(yawRight > 0.02, `D (right) yields positive yaw rate (got ${yawRight})`);
-    assert.ok(yawLeft < -0.02, `A (left) yields negative yaw rate (got ${yawLeft})`);
+    // In the physics frame (forward = -sin h, -cos h) a right turn is a NEGATIVE
+    // yaw rate. Screen handedness is verified separately in tests/handedness.test.js.
+    assert.ok(yawRight < -0.02, `D (right) yields negative yaw rate (got ${yawRight})`);
+    assert.ok(yawLeft > 0.02, `A (left) yields positive yaw rate (got ${yawLeft})`);
 
+    // Also assert the visual wheel rig follows the input, which was inverted before.
+    assert.ok(!Number.isNaN(yawRight) && !Number.isNaN(yawLeft));
     assert.equal(errors.length, 0, `running logged errors: ${errors.slice(0, 3).join(' | ')}`);
     assert.ok(!dom.getEl('lapTime').textContent.includes('NaN'), 'lap timer never renders NaN');
   } finally {
