@@ -1,0 +1,148 @@
+// Track spline — pure JS (no THREE) so it runs identically in browser and node tests.
+// Closed uniform CatmullRom + arc-length resample, tangents/normals/curvature,
+// windowed nearest search, and build-time validation (self-intersection / ROAD_W overlap).
+
+function catmullRomPoint(p0, p1, p2, p3, u) {
+  const u2 = u * u, u3 = u2 * u;
+  return {
+    x: 0.5 * ((2 * p1.x) + (-p0.x + p2.x) * u + (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * u2 + (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * u3),
+    z: 0.5 * ((2 * p1.z) + (-p0.z + p2.z) * u + (2 * p0.z - 5 * p1.z + 4 * p2.z - p3.z) * u2 + (-p0.z + 3 * p1.z - 3 * p2.z + p3.z) * u3),
+  };
+}
+
+function denseSample(ctrl, perSegment) {
+  const n = ctrl.length;
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const p0 = ctrl[(i - 1 + n) % n], p1 = ctrl[i], p2 = ctrl[(i + 1) % n], p3 = ctrl[(i + 2) % n];
+    for (let j = 0; j < perSegment; j++) out.push(catmullRomPoint(p0, p1, p2, p3, j / perSegment));
+  }
+  return out;
+}
+
+function arcLengthResample(dense, samples) {
+  const m = dense.length;
+  const cum = new Array(m + 1).fill(0);
+  for (let i = 0; i < m; i++) {
+    const a = dense[i], b = dense[(i + 1) % m];
+    cum[i + 1] = cum[i] + Math.hypot(b.x - a.x, b.z - a.z);
+  }
+  const total = cum[m];
+  const out = [];
+  let seg = 0;
+  for (let k = 0; k < samples; k++) {
+    const target = (k / samples) * total;
+    while (seg < m - 1 && cum[seg + 1] < target) seg++;
+    const a = dense[seg % m], b = dense[(seg + 1) % m];
+    const segLen = cum[seg + 1] - cum[seg] || 1e-9;
+    const f = (target - cum[seg]) / segLen;
+    out.push({ x: a.x + (b.x - a.x) * f, z: a.z + (b.z - a.z) * f });
+  }
+  return { pts: out, length: total };
+}
+
+function buildTrack(trackCfg) {
+  const ctrl = trackCfg.controlPoints.map(p => ({ x: p[0], z: p[1] }));
+  const samples = trackCfg.samples || 900;
+  const roadWidth = trackCfg.roadWidth || 12.2;
+  const dense = denseSample(ctrl, 24);
+  const { pts, length } = arcLengthResample(dense, samples);
+
+  const tangents = new Array(samples), normals = new Array(samples);
+  for (let i = 0; i < samples; i++) {
+    const a = pts[(i - 1 + samples) % samples], b = pts[(i + 1) % samples];
+    let tx = b.x - a.x, tz = b.z - a.z;
+    const tl = Math.hypot(tx, tz) || 1e-9; tx /= tl; tz /= tl;
+    tangents[i] = { x: tx, z: tz };
+    normals[i] = { x: -tz, z: tx }; // left normal
+  }
+  const curv = new Array(samples), signedCurv = new Array(samples);
+  for (let i = 0; i < samples; i++) {
+    const t0 = tangents[(i - 1 + samples) % samples], t1 = tangents[i];
+    const dot = Math.max(-1, Math.min(1, t0.x * t1.x + t0.z * t1.z));
+    const ang = Math.acos(dot);
+    const seg = Math.hypot(pts[i].x - pts[(i + 1) % samples].x, pts[i].z - pts[(i + 1) % samples].z) || 1e-9;
+    curv[i] = ang / seg;
+    signedCurv[i] = (t0.x * t1.z - t0.z * t1.x) / seg; // + = left turn
+  }
+  const segLen = length / samples;
+
+  function nearest(x, z, lastIdx, window = 40) {
+    let best = lastIdx, bd = Infinity;
+    for (let k = -window; k <= window; k++) {
+      const i = (lastIdx + k + samples) % samples;
+      const dx = pts[i].x - x, dz = pts[i].z - z, d = dx * dx + dz * dz;
+      if (d < bd) { bd = d; best = i; }
+    }
+    const dx = x - pts[best].x, dz = z - pts[best].z;
+    return {
+      idx: best, dist: Math.sqrt(bd),
+      side: dx * normals[best].x + dz * normals[best].z,
+      pt: pts[best], n: normals[best], t: tangents[best],
+      curvature: curv[best], signedCurvature: signedCurv[best],
+    };
+  }
+  function nearestFull(x, z) {
+    let best = 0, bd = Infinity;
+    for (let i = 0; i < samples; i++) {
+      const dx = pts[i].x - x, dz = pts[i].z - z, d = dx * dx + dz * dz;
+      if (d < bd) { bd = d; best = i; }
+    }
+    const dx = x - pts[best].x, dz = z - pts[best].z;
+    return {
+      idx: best, dist: Math.sqrt(bd),
+      side: dx * normals[best].x + dz * normals[best].z,
+      pt: pts[best], n: normals[best], t: tangents[best],
+      curvature: curv[best], signedCurvature: signedCurv[best],
+    };
+  }
+  return { ctrl, pts, tangents, normals, curv, signedCurv, samples, roadWidth, length, segLen, nearest, nearestFull };
+}
+
+function segIntersect(a, b, c, d) {
+  const o = (p, q, r) => (q.x - p.x) * (r.z - p.z) - (q.z - p.z) * (r.x - p.x);
+  const o1 = o(a, b, c), o2 = o(a, b, d), o3 = o(c, d, a), o4 = o(c, d, b);
+  return (o1 > 0) !== (o2 > 0) && (o3 > 0) !== (o4 > 0);
+}
+
+function validateTrack(track, roadWidth) {
+  const errors = [];
+  const { ctrl, pts, samples } = track;
+  // 1) Control-polygon self-intersection (closed, skip adjacent segments)
+  const n = ctrl.length;
+  for (let i = 0; i < n; i++) {
+    const a = ctrl[i], b = ctrl[(i + 1) % n];
+    for (let j = i + 1; j < n; j++) {
+      if (j === i) continue;
+      if ((j + 1) % n === i || j === (i + 1) % n) continue; // adjacent share an endpoint
+      const c = ctrl[j], d = ctrl[(j + 1) % n];
+      if (segIntersect(a, b, c, d)) errors.push(`control segments ${i} and ${j} intersect`);
+    }
+  }
+  // 2) ROAD_W overlap: min distance between non-adjacent samples must exceed road width
+  let minDist = Infinity, minPair = null;
+  const gap = 24; // samples apart considered "non-adjacent"
+  for (let i = 0; i < samples; i += 2) {
+    for (let j = i + gap; j < samples; j += 2) {
+      const di = Math.min(Math.abs(i - j), samples - Math.abs(i - j));
+      if (di < gap) continue;
+      const d = Math.hypot(pts[i].x - pts[j].x, pts[i].z - pts[j].z);
+      if (d < minDist) { minDist = d; minPair = [i, j]; }
+    }
+  }
+  if (minDist < roadWidth) errors.push(`ROAD_W overlap: min non-adjacent distance ${minDist.toFixed(1)}m < ${roadWidth}m at ${minPair}`);
+  // 3) Shape stats (prove "not a circle")
+  let cx = 0, cz = 0; ctrl.forEach(p => { cx += p.x; cz += p.z; }); cx /= n; cz /= n;
+  const radii = ctrl.map(p => Math.hypot(p.x - cx, p.z - cz));
+  const mean = radii.reduce((a, b) => a + b, 0) / n;
+  const sd = Math.sqrt(radii.reduce((a, b) => a + (b - mean) ** 2, 0) / n);
+  const radiiCv = sd / mean;
+  const sortedCurv = [...track.curv].sort((a, b) => a - b);
+  const curvMedian = sortedCurv[Math.floor(samples / 2)];
+  const curvMax = sortedCurv[samples - 1];
+  if (radiiCv < 0.04) errors.push(`track reads as a circle: radii CV ${(radiiCv * 100).toFixed(1)}% < 4%`);
+  if (curvMax < curvMedian * 3) errors.push(`curvature too uniform (max/median ${(curvMax / Math.max(curvMedian, 1e-9)).toFixed(1)} < 3)`);
+  return { ok: errors.length === 0, errors, length: track.length, minNonAdjacentDist: minDist, radiiCv, curvMedian, curvMax };
+}
+
+export { buildTrack, validateTrack };
