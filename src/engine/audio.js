@@ -40,13 +40,26 @@
 //   limiter  - hard ignition cut stutter at the rev limit
 
 import {
-  firingConfig, popsPerSecond, fundamentalHz, limiterCut,
+  firingConfig, popsPerSecond, limiterCut,
   cylinderCharacter, overrunAmount,
-  firingTable, inductionCharacter, pulseCharacter,
+  firingTable, inductionCharacter, pulseCharacter, popRateHz, popDue,
 } from './audio/firing.js';
 import {
-  combustionPulse, exhaustPop, pinkNoise, softClipCurve, sealLoop,
+  pulseFixed, exhaustPop, pinkNoise, softClipCurve, sealLoop,
 } from './audio/voice.js';
+
+// ---- fixed exhaust pipe modes ------------------------------------------------------------
+//
+// These are geometry, not tuning knobs that follow the engine. The header pipes and collector
+// on a cross-plane V8 give a strong quarter-wave mode in the ~100-130 Hz region and a second
+// around ~320-380 Hz, and those numbers do not move when the engine spins faster -- the pipe
+// is the same length at 900 rpm as at 8,200. Everything about rpm lives in how hard these
+// modes are excited (Q and level), never in where they sit.
+//
+// Keeping them fixed is what stops the exhaust note from climbing with the revs.
+const EXHAUST_MODE_1 = 112;  // Hz
+const EXHAUST_MODE_2 = 344;  // Hz
+
 
 let AC = null, muted = false, eng = null, limiterActive = false, lastThud = 0;
 
@@ -110,15 +123,32 @@ function initAudio(carCfg = {}) {
   // Combustion pulses across the rev range. Interpolated between these by
   // playbackRate + filter settings at runtime, which is cheaper and smoother than
   // re-synthesising a pulse per event.
+  // Five pulse lengths, from the long soft chuff at idle to the short hard crack at the
+  // redline. The FORMANT FREQUENCIES are identical in all of them (see pulseFixed):
+  // only duration and edge change with rpm, so the engine gains bite as it revs without
+  // its pitch climbing. Rendering them from f0 harmonics -- as this used to -- made the
+  // pulse's spectrum literally be f0, and since every cycle repeated identically the
+  // perceived pitch was the firing rate itself: 47 Hz at idle, 539 Hz at the redline.
   const pulseCfg = [0, 0.25, 0.5, 0.75, 1].map((k, i) => {
     const rpm = 900 + k * (8200 - 900);
     const pc = pulseCharacter(rpm, 8200);
-    const data = combustionPulse({
-      sr, f0: fundamentalHz(rpm), duration: pc.duration,
-      brightness: 0.1 + k * 0.85, seed: 101 + i,
+    const data = pulseFixed({
+      sr, duration: pc.duration,
+      edge: 0.05 + k * 0.9,
+      seed: 101 + i,
     });
     return { k, buffer: makeBuffer(AC, data, sr) };
   });
+
+  // Four renders per length, cycled, so consecutive pulses are never bit-identical. A
+  // perfectly repeating waveform is what makes a sampled engine sound synthetic.
+  const pulseVariants = pulseCfg.map((p, i) => [p, 1, 2, 3].map(v => {
+    const rpm = 900 + p.k * (8200 - 900);
+    const pc = pulseCharacter(rpm, 8200);
+    return makeBuffer(AC, pulseFixed({
+      sr, duration: pc.duration, edge: 0.05 + p.k * 0.9, seed: 200 + i * 10 + v,
+    }), sr);
+  }));
 
   // Pops. Several intensities, each with its own seed, so consecutive pops are never
   // identical -- a repeating click is the thing that makes a synthesised pop obvious.
@@ -179,7 +209,8 @@ function initAudio(carCfg = {}) {
   eng = {
     master, comp, shaper, exhaustRes, exhaustRes2, exhaustLP, exhaustGain, bank,
     intakeBP, intakeGain, skidBP, skidGain, windHP, windGain,
-    pulseCfg, popBuffers, pinkBuf, sr,
+    pulseCfg, pulseVar: pulseVariants, popBuffers, pinkBuf, sr,
+    popPhase: 0, popSeq: 0, pulseSeq: 0,
     cfg: {
       layout: carCfg.layout || 'crossplane',
       redline: carCfg.redline || 8400,
@@ -242,15 +273,15 @@ function playPulse(at, bankIdx, gain, buffer, rate, releaseSec) {
  * that maps its fundamental onto the firing frequency.
  */
 function pulseForRpm(rpm) {
-  const kmax = eng.pulseCfg.length - 1;
+  const kmax = eng.pulseVar.length - 1;
   const k = Math.min(1, Math.max(0, (rpm - 900) / (8200 - 900))) * kmax;
-  const i0 = Math.floor(k), i1 = Math.min(kmax, i0 + 1);
-  const frac = k - i0;
-  const a = eng.pulseCfg[i0], b = eng.pulseCfg[i1];
-  // Interpolate between two pre-rendered pulses rather than retuning one, so the timbre
-  // changes with rpm the way the engine does and not just its pitch.
-  const srcRpm = 900 + a.k * (8200 - 900);
-  return { a: a.buffer, b: b.buffer, frac, rate: Math.max(0.5, Math.min(2.5, rpm / srcRpm)) };
+  const i0 = Math.round(k);
+  const group = eng.pulseVar[i0] || eng.pulseVar[kmax];
+  // Cycle the variants. Playback rate is held at 1.0 on purpose: the buffers are already
+  // the right length for this rpm, and retuning one to "match" a higher rpm is precisely
+  // what shifted the pitch up with the revs.
+  eng.pulseSeq = (eng.pulseSeq || 0) + 1;
+  return group[eng.pulseSeq % group.length];
 }
 
 function thud() {
@@ -303,8 +334,9 @@ function firePop(at, bankIdx, gain, rpm, intensity) {
   // Vary the playback rate deterministically. It must not be Math.random: the game is
   // replayed from recorded state, and the whole physics path was made deterministic for
   // exactly this reason. A rotating counter gives the same "no two pops alike" effect.
-  eng.popSeq = (eng.popSeq || 0) + 1;
-  const rate = 0.92 + ((eng.popSeq * 0.37) % 1) * 0.18;
+  // Small rate variation only (+/-6%). A wide spread shifted the pop's formants enough
+  // that a burst sounded like three different events rather than the same pipe.
+  const rate = 0.97 + ((eng.popSeq * 0.37) % 1) * 0.06;
   const release = 0.012;
   playPulse(at, bankIdx, gain * (0.55 + 0.45 * intensity), buffer, rate, release);
   eng.popCount++;
@@ -372,20 +404,29 @@ function updateAudio(dt, vf, vl, throttle, alphaR, rpm, redline, idle) {
         // fire, which is what a hard-cut limiter actually sounds like.
         const fired = !eng.limiterCutting || limiterCut(rpm, redline, eng.nextPopTime) > 0;
         if (fired) {
-          // Overrun: some combustion events become full backfires. They are still timed
-          // by the crank, so the pop rate stays rpm-locked.
-          const bang = eng.overrun > 0 && Math.random() < eng.overrun * 0.55;
+          // Overrun pops are a SEPARATE, RARE event -- not a chance applied to every
+          // combustion event.
+          //
+          // The old code gave each event a ~55% chance of becoming a pop, so at 5500 rpm
+          // that is 200 pops per second. Far faster than a pop can sound like a pop, so
+          // it was a buzzing noise floor rather than individual bangs -- and since each
+          // one was a burst of noise, THAT is where the remaining "white noise" came
+          // from. popRateHz caps the rate at a few per second and needs revs to open up.
+          //
+          // Pops can still only land on a combustion event, so they stay locked to the
+          // crank; what changed is how often one is chosen.
+          const popNoise = ((eng.popSeq * 2654435761) % 1000) / 1000;
+          const rateHz = popRateHz(rpm, eng.overrun, redline);
+          const due = popDue(eng.popPhase, rateHz, eventGap, 0.7, popNoise);
+          eng.popPhase = due.phase;
+          const bang = due.due;
           if (bang) {
+            eng.popSeq++;
             firePop(eng.nextPopTime, ev.bank, fc.gains[ev.index], rpm, eng.overrun);
           } else {
-            const p = pulseForRpm(rpm);
             const ch2 = ch || { length: 1, level: 1 };
             const g = fc.gains[ev.index] * ch2.level * (0.5 + 0.5 * thr);
-            playPulse(eng.nextPopTime, ev.bank, g, p.a, p.rate * (1 + (ch2.length - 1) * 0.12), 0.004);
-            if (p.frac > 0.01) {
-              // Crossfade the next brightness step in on top, scaled by how far between.
-              playPulse(eng.nextPopTime, ev.bank, g * p.frac, p.b, p.rate, 0.004);
-            }
+            playPulse(eng.nextPopTime, ev.bank, g, pulseForRpm(rpm), 1.0, 0.004);
             eng.popCount++;
           }
         }
@@ -406,22 +447,33 @@ function updateAudio(dt, vf, vl, throttle, alphaR, rpm, redline, idle) {
   eng.prevThrottle = thr;
   eng.overrun += (overrunTarget - eng.overrun) * Math.min(1, dt * 9);
 
-  // ---- exhaust resonator tracks the firing frequency
-  const f0 = fundamentalHz(rpm);
-  eng.exhaustRes.frequency.setTargetAtTime(Math.max(80, f0 * 1.6), t, 0.02);
-  eng.exhaustRes.Q.setTargetAtTime(0.9 + rpmN * 1.1, t, 0.05);
-  eng.exhaustRes2.frequency.setTargetAtTime(Math.max(120, f0 * 3.0), t, 0.03);
-  eng.exhaustLP.frequency.setTargetAtTime(700 + rpmN * 3400 + thr * 1200, t, 0.04);
+  // ---- exhaust resonators: FIXED pipe modes, not rpm-scaled
+  //
+  // These used to be tuned to f0*1.6 and f0*3.0, i.e. re-tuned to the firing frequency
+  // every frame. That is the wrong physics and it was audible: a band-pass that slides up
+  // the spectrum as revs rise drags the whole timbre upward with it. Measured on the full
+  // chain, the output peak climbed 88 Hz @900 rpm -> 300 @1500 -> 900 @4500, so the note
+  // tracked the revs no matter how stationary the pulse itself was.
+  //
+  // A pipe's resonances are set by its length and diameter -- geometry, which does not
+  // change when the engine spins faster. So they are now FIXED. What changes with rpm is
+  // only how hard they are excited: Q and level rise with load and revs, which reads as
+  // the engine getting harder and more resonant without the pitch moving at all.
+  eng.exhaustRes.frequency.setTargetAtTime(EXHAUST_MODE_1, t, 0.2);
+  eng.exhaustRes.Q.setTargetAtTime(0.85 + rpmN * 0.75, t, 0.05);
+  eng.exhaustRes2.frequency.setTargetAtTime(EXHAUST_MODE_2, t, 0.2);
+  eng.exhaustRes2.Q.setTargetAtTime(0.9 + rpmN * 0.6, t, 0.05);
+  eng.exhaustLP.frequency.setTargetAtTime(1500 + rpmN * 1900 + thr * 900, t, 0.04);
   // On the overrun the pipe is still hot but there is almost no flow, so the steady
   // component drops away and leaves room for the crackles.
   const exhaustLevel = (0.46 + thr * 0.42) * (limiterNow ? 0.72 + cut * 0.28 : 1) * (1 - eng.overrun * 0.35);
   eng.exhaustGain.gain.setTargetAtTime(exhaustLevel, t, 0.03);
   eng.bank[0].g.gain.setTargetAtTime(1, t, 0.02);
   eng.bank[1].g.gain.setTargetAtTime(1, t, 0.02);
-  // Push the pipe's resonance up as it cleans out, which is what makes a lifted V8 go
-  // hard and hollow rather than just quiet.
-  eng.exhaustRes.frequency.setTargetAtTime(
-    Math.max(80, f0 * (1.6 + eng.overrun * 1.1)), t, 0.04);
+  // On the overrun the pipe goes hard and hollow rather than just quiet. Since the mode
+  // frequency is fixed geometry it must NOT move -- only its Q opens up, which is what a
+  // flowing pipe actually does.
+  eng.exhaustRes.Q.setTargetAtTime(0.85 + rpmN * 0.75 + eng.overrun * 1.6, t, 0.05);
 
   // ---- intake: resonant peak rises with rpm, level follows throttle
   //

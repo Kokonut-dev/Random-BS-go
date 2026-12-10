@@ -134,5 +134,9 @@
   "loadTransferTau": 0.06,
   "loadTransferTau_note": "Time constant, seconds, for the sprung mass to take up lateral load transfer. The geometric part of transfer is immediate; the part carried through the springs needs the body to roll, and the dampers set how fast. A real car's roll gradient settles in roughly 0.05-0.15 s. This matters for feel: a keyboard commands full lock in one frame, and an instantaneous full transfer would snap the outside tyre to a load it cannot use before the body has even moved.",
   "crossWeight": 0.0,
-  "crossWeight_note": "Fraction of static axle load carried as a diagonal cross-weight (corner weighting). 0 = perfectly even. Real cars are never perfect, but a symmetric default keeps left/right behaviour identical, which the tests rely on."
+  "crossWeight_note": "Fraction of static axle load carried as a diagonal cross-weight (corner weighting). 0 = perfectly even. Real cars are never perfect, but a symmetric default keeps left/right behaviour identical, which the tests rely on.",
+  "rpmRiseRate": 7200,
+  "rpmRiseRate_note": "How fast the engine can gain revs at full throttle, in rpm/s, limited by the inertia of the crank, flywheel and clutch. A light-flywheel racing V8 climbs at roughly 7,000-10,000 rpm/s in neutral, faster in first gear. This is what makes the throttle feel connected: a small opening climbs gently, a big one climbs hard. The old model used a single first-order time constant for both directions, so revving up and falling back took the same time and every throttle input felt the same.",
+  "rpmFallRate": 3100,
+  "rpmFallRate_note": "How fast rpm falls when the engine is de-revving, in rpm/s, set by flywheel inertia plus pumping losses. Deliberately MUCH slower than rpmRiseRate -- that asymmetry is the whole character of a rev. When the throttle is shut this is multiplied by ~1.15 for engine braking, and when the drivetrain is dragging the engine down after an upshift it is multiplied by 1.7 so the shift snaps instead of sagging. An engine that drops as fast as it climbs sounds like a synthesizer."
 }

@@ -143,22 +143,85 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   const launchHold = inLaunchZone && input.throttle > 0.85 && input.brake > 0.1;
   state.launchHold = launchHold;
 
+  // Is the clutch still slipping? Only during a standing start, and only while the car
+  // is slow enough that it cannot be fully engaged yet. This used to be keyed purely on
+  // `speedAbs < 2.5`, which meant that lifting off while stationary dropped the engine
+  // OUT of the clutch branch and let the throttle map pull it toward a target it could
+  // never reach -- so revs hung at ~2,900 and crept down at 64 rpm/s instead of falling.
+  const clutchSlipping = inLaunchZone && (speedAbs < 2.5 || state.clutchEngagement < 0.99);
+
+  // Engine inertia, used by every regime below. A light-flywheel racing V8 climbs at
+  // roughly 7,000-9,000 rpm/s and de-revs at well under half that; the asymmetry is the
+  // whole character of a rev. Off a standing start the flywheel is still the limit even
+  // while the clutch slips, which is why these live here rather than inside the
+  // free-revving branch: otherwise a launch could snap to the bite point instantly and
+  // the engine would have no mass at all.
+  const rpmUpRate = carCfg.rpmRiseRate ?? 7200;    // rpm/s at full throttle
+  const rpmDnRate = carCfg.rpmFallRate ?? 3100;    // rpm/s, flywheel overrun
+
   if (launchHold) {
     // Hold rpm at the bite point, clutch open, brake holds the car.
     state.rpm += (BITE - state.rpm) * Math.min(1, dt * 8);
     state.clutchEngagement = 0;
-  } else if (inLaunchZone && input.throttle > 0.1) {
+  } else if (clutchSlipping && input.throttle > 0.1) {
     // Standing start without brake: slip the clutch at the bite point (no flare to redline).
     const slipTarget = Math.max(wheelDerivedRpm, BITE);
-    state.rpm += (slipTarget - state.rpm) * Math.min(1, dt * 10);
+    // Chase the bite point, but never faster than the flywheel can actually accelerate.
+    // Scaling by pedal position matters here: feathering the throttle off the line should
+    // bring the revs up gently, while dumping it should let them flare. A flat cap made
+    // a quarter pedal and a full pedal climb at exactly the same rate, which felt (and
+    // sounded) like a switch rather than a throttle.
+    const slipRate = (carCfg.launchBiteRate ?? 5400) * Math.max(0.3, Math.pow(input.throttle, 0.8));
+    const chase = (slipTarget - state.rpm) * Math.min(1, dt * 10);
+    state.rpm += Math.max(-slipRate * dt, Math.min(slipRate * dt, chase));
     const targetEng = clamp(speedAbs / 7, 0.18, 1);
     state.clutchEngagement += (targetEng - state.clutchEngagement) * Math.min(1, dt * 6);
   } else {
     state.clutchEngagement += (1 - state.clutchEngagement) * Math.min(1, dt * 8);
     const throttleRpm = carCfg.idle + input.throttle * (carCfg.redline - carCfg.idle) * 0.92;
-    const slipFactor = clamp(1 - speedAbs / 7, 0, 1);
-    const targetRpm = lerp(wheelDerivedRpm, throttleRpm, slipFactor * 0.92);
-    state.rpm += (targetRpm - state.rpm) * Math.min(1, dt * (input.throttle > 0.1 ? 14 : 9));
+    // Off throttle the engine returns to idle, regardless of road speed. The previous
+    // blend pulled it toward `wheelDerivedRpm` whenever the car was slow, which is why a
+    // stationary lift-off settled at ~2,900 rpm instead of falling to idle: the gearbox
+    // was still turning slow enough to look like a clutch slip target.
+    const coastTarget = input.throttle < 0.05 ? carCfg.idle : throttleRpm;
+    const slipFactor = input.throttle < 0.05 ? 0 : clamp(1 - speedAbs / 7, 0, 1);
+    const targetRpm = lerp(wheelDerivedRpm, coastTarget, input.throttle < 0.05 ? 1 : slipFactor * 0.92);
+    // --- Engine inertia: rev up freely, rev down with the flywheel -------------------
+    //
+    // The old model chased `targetRpm` with one first-order time constant (14/s on power,
+    // 9/s off it). That is wrong in a way you can hear: it makes the engine climb and fall
+    // back at the same rate, makes a small throttle opening take as long as a big one, and
+    // makes every lift-off sound like a synthetic sweep. A real engine has a rotating mass,
+    // and the whole character of a rev lives in how it is treated.
+    //
+    // Three regimes, because three different things are turning the engine:
+    //
+    //  1. Revving up. The throttle accelerates the crank and flywheel, so the climb is rate
+    //     limited by their inertia (~6,000-9,000 rpm/s for a light racing V8) and scales
+    //     with pedal position -- a blip climbs gently, a floor climbs hard.
+    //  2. Dragged down by the drivetrain. Target is below rpm while the throttle is still
+    //     open, which is an upshift at speed. The clutch and gearbox are driving the engine
+    //     here, not the flywheel, so it drops fast -- this is what makes an upshift snap
+    //     rather than sag.
+    //  3. Free de-rev. Throttle shut and the target is below rpm: only inertia and pumping
+    //     losses remain, so the engine hangs on the revs and settles. Deliberately much
+    //     slower than the climb, which is the asymmetry that makes a de-rev sound real.
+    const coasting = input.throttle < 0.05;
+    // At the top of the range the engine has less leverage against its own inertia.
+    const top = carCfg.shiftUp * 0.6;
+    const highLoadFalloff = 1 - 0.35 * clamp((state.rpm - top) / Math.max(1, carCfg.redline - top), 0, 1);
+
+    if (targetRpm > state.rpm) {
+      // Regime 1: revving up, limited by inertia and by how far the pedal is down.
+      const riseScale = Math.max(0.15, Math.pow(input.throttle, 0.75));
+      state.rpm = Math.min(targetRpm, state.rpm + rpmUpRate * riseScale * highLoadFalloff * dt);
+    } else {
+      // Regimes 2 and 3: the engine is being slowed, either by the drivetrain (throttle
+      // open) or by its own flywheel and pumping losses (throttle shut).
+      const drag = coasting ? 1 : 1.7;
+      const pumping = coasting ? 1.15 : 1;
+      state.rpm = Math.max(targetRpm, state.rpm - rpmDnRate * drag * pumping * highLoadFalloff * dt);
+    }
   }
   state.rpm = clamp(state.rpm, carCfg.idle, carCfg.redline + 180);
 
