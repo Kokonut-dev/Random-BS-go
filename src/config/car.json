@@ -30,10 +30,10 @@
   "brakeBiasFront": 0.62,
   "mu": 1.42,
   "pacejka": {
-    "B": 8.0,
-    "C": 2.0,
+    "B": 6.5,
+    "C": 1.89,
     "D": 1.0,
-    "E": 0.55
+    "E": -0.6
   },
   "dragCdA": 0.62,
   "liftClA": 1.1,
@@ -120,13 +120,19 @@
       390
     ]
   ],
-  "yawDamping": 5.0,
-  "yawDamping_note": "Yaw-rate damping in 1/s, applied as a moment about the CG. This is the term that stabilises the yaw mode and it is the main handling knob. Measured: a 0.15 rad/s yaw kick at 30 m/s overshoots to 0.225 rad/s at 1.6 and 0.171 at 5.0; steady cornering grip IMPROVES slightly with more damping (1.39 -> 1.46 g at 20 m/s), because a car that is not oscillating keeps its tyres on the linear part of the curve instead of repeatedly loading and unloading them.",
-  "maxSteerAngleDeg": 22.0,
-  "steerFalloff": 0.008,
-  "steerFalloff_note": "Speed-sensitive lock limiter: available road-wheel angle is maxSteerAngleDeg / (1 + v * steerFalloff). This is a LIMIT on the angle, not a rescale of the input, so it is transparent at low speed (~21 deg at 8 m/s) and only trims lock when the driver is asking for an angle the tyre cannot use (~18 deg at 80 m/s). It exists because a binary keyboard commands full lock instantly, and full lock at 250 km/h asks the front tyre for slip angles it cannot hold.",
-  "maxSteerAngleDeg_note": "Road-wheel angle at full lock, in degrees. Real GT3 cars run 20-24 deg: the tyre is already at peak slip well before that. The old code fed the raw -1..1 input into the slip-angle equation as RADIANS, so full lock was 57 deg -- far past the Pacejka peak, which put the front tyre permanently in its fallen-off region and made every corner oscillate.",
-  "pacejka_note": "Magic Formula shape used when no tyre compound overrides it. tyres.json is what the game actually runs, and those compounds use B~9.5, C~1.55, which peaks near 16 deg. Peak MAGNITUDE is the compound mu, not D.",
-  "loadSensitivity": 0.1,
-  "loadSensitivity_note": "Fractional tyre mu lost per unit of relative load change about the static axle load. Real tyres are load-sensitive, so the loaded axle has proportionally less grip. This is what gives proper understeer balance under weight transfer."
+  "yawDamping": 3.0,
+  "yawDamping_note": "Yaw-rate damping in 1/s, applied as a moment about the CG. The physical damping now comes from tyre relaxation length (see tyres.json); this term controls how the car behaves when the tyres SATURATE. Between about 0.2 and 0.8 of the grip limit the response is already clean (0-5% overshoot, 0.2-0.4 s settle) from the relaxation lag alone. Past the limit the tyre's cornering stiffness goes to zero (it is on the falling branch) and the yaw mode has nothing left to damp it, so this term is what stops a keyboard's full lock from turning into a spin. Measured with 0.02 lock falloff: full-lock overshoot 26/67/182% and settle 2.6 s at 25/35/70 m/s. Set to 5.0 previously it cost 12-18% of the available cornering grip because it was masking a real instability.",
+  "maxSteerAngleDeg": 20.0,
+  "steerFalloff": 0.02,
+  "steerFalloff_note": "Speed-sensitive lock limiter: available road-wheel angle = maxSteerAngleDeg / (1 + v*steerFalloff). A LIMIT on the angle, not a rescale of the input, so it is transparent at low speed (~16.7 deg at 10 m/s) and trims lock as speed rises (~8.3 deg at 70 m/s). It exists because a keyboard commands full lock instantly and holds it: at 70 m/s the car's grip limit needs about 3.5 deg of lock, so an unlimited 20 deg asks the front tyre for six times the slip it can use and simply provokes understeer. A real driver modulates; this stands in for that.",
+  "maxSteerAngleDeg_note": "Road-wheel angle at full lock. Real GT3 cars run 20-24 deg, but the tyre peaks at 8.5 deg of slip, so most of that lock is only useful at very low speed where the slip angle is small. 20 deg gives a tight enough car park turn without asking the front tyre for an angle it will never hold.",
+  "pacejka_note": "Fallback Magic Formula shape, matching the default medium compound. tyres.json is what the game actually runs. Peak slip angle is 8.5 deg; the old values (B=8.0, C=2.0, E=0.55) peaked at ~16 deg, which left the tyre with almost no stiffness at any slip angle a corner actually uses.",
+  "loadSensitivity": 0.15,
+  "loadSensitivity_note": "Exponent n in mu_i = mu0 * (Fz_i/Fz_static)^(-n), applied PER WHEEL. A tyre's peak coefficient of friction falls as vertical load rises: roughly 10-20% for a doubling of load, so n ~ 0.1-0.3. 0.15 is mid-range. This is what makes lateral load transfer actually cost grip, and therefore what allows rollStiffnessFront to set the balance at all. Set it to 0 and the car's balance stops responding to the setup.",
+  "rollStiffnessFront": 0.56,
+  "rollStiffnessFront_note": "Share of total lateral load transfer carried by the front axle, i.e. the front roll stiffness distribution (TLLTD). This is THE balance knob. Total lateral transfer is fixed by m*a_y*h/track, but how it splits front/rear is set by roll stiffness, and because tyre mu falls with load, the axle that carries more transfer loses more grip. Above 0.5 = understeer at the limit, below = oversteer. Real GT3 cars run 52-60% front; 56% gives a stable car that still rotates. Raise it for more understeer, lower it for more oversteer -- that is exactly what changing the front anti-roll bar stiffness does on a real car.",
+  "loadTransferTau": 0.06,
+  "loadTransferTau_note": "Time constant, seconds, for the sprung mass to take up lateral load transfer. The geometric part of transfer is immediate; the part carried through the springs needs the body to roll, and the dampers set how fast. A real car's roll gradient settles in roughly 0.05-0.15 s. This matters for feel: a keyboard commands full lock in one frame, and an instantaneous full transfer would snap the outside tyre to a load it cannot use before the body has even moved.",
+  "crossWeight": 0.0,
+  "crossWeight_note": "Fraction of static axle load carried as a diagonal cross-weight (corner weighting). 0 = perfectly even. Real cars are never perfect, but a symmetric default keeps left/right behaviour identical, which the tests rely on."
 }

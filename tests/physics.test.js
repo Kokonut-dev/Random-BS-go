@@ -157,23 +157,35 @@ test('steering direction: input.steer > 0 turns the car to the driver right', ()
 
 // --- Regression: compound mu was only applied to longitudinal traction, so
 // Soft/Medium/Hard all cornered at the same ~1.0 g.
-test('cornering grip: compound mu reaches the lateral Pacejka path', () => {
-  const cornerG = (tyre) => {
+// Peak lateral grip for a compound, found by SWEEPING steering angle.
+//
+// Full lock is not a measure of peak grip. The tyre peaks at ~8.5 deg of slip, and full
+// lock at 20 deg puts it more than twice past that, on the falling branch -- the car then
+// corners WORSE the harder you turn. Every "peak grip" figure here was previously taken
+// at full lock, which measured the post-peak branch and understated the car by ~15%.
+// A driver finds the peak by feeding in lock until the car stops turning more.
+function peakLateralG(tyre, speed = 40, secs = 4) {
+  let best = 0;
+  for (const steer of [0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.5, 0.6, 0.8, 1.0]) {
     const s = createCarState(0, 0, 0);
-    s.vz = -40;
-    let maxG = 0;
-    for (let i = 0; i < 120 * 4; i++) {
-      const tel = stepVehicle(s, { steer: 1, throttle: 0.2, brake: 0, handbrake: false }, DT, null, carCfg, tyre);
-      maxG = Math.max(maxG, Math.abs(tel.latAccel) / 9.81);
+    s.vz = -speed;
+    for (let i = 0; i < 120 * secs; i++) {
+      const v = Math.hypot(s.vx, s.vz);
+      const throttle = Math.max(0, Math.min(1, 0.3 + (speed - v) * 0.5));
+      const tel = stepVehicle(s, { steer, throttle, brake: 0, handbrake: false }, DT, null, carCfg, tyre);
+      if (i > 120 * secs * 0.5) best = Math.max(best, Math.abs(tel.latAccel) / 9.81);
     }
-    return maxG;
-  };
-  const soft = cornerG(tyresCfg.compounds.soft);
-  const hard = cornerG(tyresCfg.compounds.hard);
+  }
+  return best;
+}
+
+test('cornering grip: compound mu reaches the lateral Pacejka path', () => {
+  const soft = peakLateralG(tyresCfg.compounds.soft);
+  const hard = peakLateralG(tyresCfg.compounds.hard);
   assert.ok(soft > hard, `soft (${soft.toFixed(2)} g) out-grips hard (${hard.toFixed(2)} g)`);
   // A 550 hp GT3 car on slicks should pull GT3-ish cornering loads, not road-car ones.
   assert.ok(soft > 1.3 && soft < 2.2, `soft peak lateral ${soft.toFixed(2)} g in 1.3-2.2 g band`);
-  assert.ok(cornerG(tyresCfg.compounds.medium) > 1.3, 'medium corners above 1.3 g');
+  assert.ok(peakLateralG(tyresCfg.compounds.medium) > 1.3, 'medium corners above 1.3 g');
 });
 
 test('telemetry: latAccel/longAccel are exported for the debug HUD', () => {
@@ -239,27 +251,11 @@ test('a held steering input reaches a steady corner instead of oscillating', () 
 });
 
 test('cornering reaches GT3 load rather than a fraction of the available grip', () => {
-  // The tyres offer ~1.42 mu, so the car should be able to corner near the limit, not
-  // wheeze round at 0.3-0.7 g. Hold speed with a simple governor so this measures the
-  // grip ceiling rather than however fast the throttle happened to drive the car.
-  // Full lock at ~20 m/s is the geometry-limited (hairpin) case.
-  const s = createCarState(0, 0, 0);
-  s.vz = -21;
-  let tel, best = 0;
-  for (let i = 0; i < 120 * 10; i++) {
-    const v = Math.hypot(s.vx, s.vz);
-    const throttle = Math.max(0, Math.min(1, 0.35 + (21 - v) * 0.4));
-    tel = stepVehicle(s, { steer: 1, throttle, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
-    // Use the actual lateral load the tyres are carrying, not v*|yawRate|.
-    //
-    // v*yawRate is only the component of lateral acceleration from turning the velocity
-    // vector; it omits d(beta)/dt, the rate the car is building sideslip. In a tight
-    // hairpin that term is large and the two disagree badly: at 21 m/s on full lock the
-    // proxy reads 0.83 g while the tyres are actually pulling 1.23 g. The old assertion
-    // was therefore failing a car that was already cornering at GT3 load.
-    best = Math.max(best, Math.abs(tel.latAccel) / 9.81);
-  }
-  assert.ok(best > 1.2, `full lock should reach near the grip limit (best ${best.toFixed(2)} g)`);
+  // The tyres offer ~1.42 mu, so the car should corner near the limit rather than wheeze
+  // round at 0.3-0.7 g. Measured by sweeping the steering, for the reason given above
+  // peakLateralG: full lock is past the tyre's peak and is not the grip ceiling.
+  const best = peakLateralG(tyreCfg, 21);
+  assert.ok(best > 1.2, `should reach near the grip limit (best ${best.toFixed(2)} g)`);
 });
 
 test('steering input is scaled to a real road-wheel angle, not used as radians', () => {
@@ -385,20 +381,50 @@ test('full lock at low speed does not spin (the "oversteers at low speed" report
   }
 });
 
-test('full lock from 21 m/s reaches GT3 load using the real lateral acceleration', () => {
-  // v*|yawRate| is only the part of lateral acceleration from rotating the velocity
-  // vector; it omits d(beta)/dt. In a hairpin that term is large, so the proxy read
-  // 0.83 g while the tyres were actually pulling 1.23 g. Assert on tel.latAccel.
+test('the reported lateral acceleration matches the car\'s actual path curvature', () => {
+  // The decisive check that had never been made: does the number the HUD shows equal the
+  // lateral acceleration implied by the trajectory the car actually follows?
+  //
+  // It did not. The old equations of motion applied the rotating-frame (Coriolis) term
+  // twice, so the car demanded 1.97x the lateral force its corner needed. The tyres
+  // reported 1.31 g of force while the fitted path radius showed the car pulling only
+  // 0.72 g. Force that never reaches the car is invisible to any test that only reads
+  // telemetry -- which is why `latAccel` alone looked healthy for so long.
+  //
+  // Fit a circle to the world-space path and compare v^2/R against tel.latAccel.
   const s = createCarState(0, 0, 0);
-  s.vz = -21;
-  let best = 0;
-  for (let i = 0; i < 120 * 10; i++) {
+  s.vz = -25;
+  const pts = [];
+  for (let i = 0; i < 120 * 6; i++) {
     const v = Math.hypot(s.vx, s.vz);
-    const throttle = Math.max(0, Math.min(1, 0.35 + (21 - v) * 0.4));
-    const tel = stepVehicle(s, { steer: 1, throttle, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
-    best = Math.max(best, Math.abs(tel.latAccel) / 9.81);
+    const throttle = Math.max(0, Math.min(1, 0.3 + (25 - v) * 0.5));
+    stepVehicle(s, { steer: 0.35, throttle, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+    if (i > 120 * 3 && i % 10 === 0) pts.push({ x: s.x, z: s.z });
   }
-  assert.ok(best > 1.2, `hairpin should pull GT3 load (best ${best.toFixed(2)} g)`);
+  const n = pts.length;
+  const mx = pts.reduce((a, p) => a + p.x, 0) / n;
+  const mz = pts.reduce((a, p) => a + p.z, 0) / n;
+  let Suu = 0, Svv = 0, Suv = 0, Suuu = 0, Svvv = 0, Suvv = 0, Svuu = 0;
+  for (const p of pts) {
+    const u = p.x - mx, w = p.z - mz;
+    Suu += u * u; Svv += w * w; Suv += u * w;
+    Suuu += u * u * u; Svvv += w * w * w; Suvv += u * w * w; Svuu += w * u * u;
+  }
+  const det = Suu * Svv - Suv * Suv;
+  const uc = ((Suuu + Suvv) / 2 * Svv - Suv * (Svvv + Svuu) / 2) / det;
+  const vc = (Suu * (Svvv + Svuu) / 2 - (Suuu + Suvv) / 2 * Suv) / det;
+  const R = Math.sqrt(uc * uc + vc * vc + (Suu + Svv) / n);
+  const spd = Math.hypot(s.vx, s.vz);
+  const pathG = spd * spd / R / 9.81;
+
+  // The car must be pulling real GT3 load, measured from its own path.
+  assert.ok(pathG > 1.0, `path curvature should show GT3 load (v^2/R = ${pathG.toFixed(2)} g)`);
+  // And the telemetry must agree with it. This is the assertion that would have caught
+  // the double-counted rotation immediately: it was 1.31 reported vs 0.72 actual.
+  const reportedG = Math.abs(s.latAccel) / 9.81;
+  const errPct = Math.abs(reportedG - pathG) / pathG * 100;
+  assert.ok(errPct < 8,
+    `reported latAccel (${reportedG.toFixed(2)} g) must match the car's actual path (${pathG.toFixed(2)} g), off by ${errPct.toFixed(0)}%`);
 });
 
 test('the car corners harder than it can accelerate, and never circles hands-off', () => {
@@ -423,4 +449,170 @@ test('the car corners harder than it can accelerate, and never circles hands-off
   assert.ok(right > 1.0, `should corner above 1.0 g at 35 m/s (got ${right.toFixed(2)})`);
   assert.ok(Math.abs(right - left) < 0.15,
     `left and right must match (${right.toFixed(2)} vs ${left.toFixed(2)})`);
+});
+
+// --- Regression suite: real tyre and handling physics ---------------------------------
+//
+// These pin the properties that make the car feel like a car. Every one of them failed
+// on the code that prompted this work, and each is written so that a future "tuning"
+// change that quietly breaks the model fails loudly here instead of surviving as a vague
+// "handling feels off" report.
+
+test('tyre curves peak at a realistic slip angle, not at twice it', () => {
+  // A racing slick reaches peak lateral force somewhere between 6 and 10 degrees of slip
+  // (road tyres: 8-10). The coefficients shipped before this work (B=9.5, C=1.55, E=0.72)
+  // put the peak at 15.8 deg. That is not a cosmetic error: local cornering stiffness on
+  // that curve is ~109,000 N/rad at 2 deg but only ~5,900 N/rad at 11 deg, so the front
+  // tyre spent every corner on a branch with 5% of its low-slip stiffness and could not
+  // counter a yaw disturbance. The car rang for seconds and averaged far below mu.
+  for (const name of ['soft', 'medium', 'hard']) {
+    const tyre = tyresCfg.compounds[name];
+    const load = 4000, mu = tyre.mu;
+    const F = (a) => pacejkaFy(a, load, mu, tyre.pacejka);
+    let peakA = 0, peakF = 0;
+    for (let a = 0; a < 0.8; a += 0.0002) {
+      const f = F(a);
+      if (f > peakF) { peakF = f; peakA = a; }
+    }
+    const peakDeg = peakA * 180 / Math.PI;
+    assert.ok(peakDeg > 5 && peakDeg < 11,
+      `${name} should peak between 5 and 11 deg of slip (got ${peakDeg.toFixed(1)} deg)`);
+    // The peak must actually reach the compound's mu, not sit below it.
+    assert.ok(peakF / load > mu * 0.95,
+      `${name} peak coefficient ${(peakF / load).toFixed(2)} should reach its mu ${mu}`);
+    // Past the peak the force must fall away, which is what gives the car a limit.
+    assert.ok(F(peakA * 2) < peakF * 0.9, `${name} must fall off past the peak`);
+  }
+});
+
+test('cornering stiffness is realistic at small slip angles', () => {
+  // ~1,100-1,400 N per degree on a 4 kN cornering load for a racing tyre at mu ~1.4.
+  // This sets how much the car responds to the first few degrees of lock, which is most
+  // of what a driver actually uses.
+  for (const name of ['soft', 'medium', 'hard']) {
+    const tyre = tyresCfg.compounds[name];
+    const load = 4000, h = 1e-5;
+    const slope = (pacejkaFy(tyre.mu && h, load, tyre.mu, tyre.pacejka) - pacejkaFy(-h, load, tyre.mu, tyre.pacejka)) / (2 * h);
+    const perDeg = slope * Math.PI / 180;
+    assert.ok(perDeg > 800 && perDeg < 1800,
+      `${name} cornering stiffness ${perDeg.toFixed(0)} N/deg should be in the 800-1800 band`);
+  }
+});
+
+test('lateral grip peaks at the tyre peak and falls away past it', () => {
+  // The car's cornering force must peak where the TYRE peaks and then drop. If it keeps
+  // rising to full lock, the tyre model is not saturating and the car has no limit
+  // behaviour at all; if the peak is at a fraction of full lock, lock is being wasted.
+  const g = (steer) => {
+    const s = createCarState(0, 0, 0);
+    s.vz = -25;
+    let best = 0;
+    for (let i = 0; i < 120 * 4; i++) {
+      const v = Math.hypot(s.vx, s.vz);
+      const throttle = Math.max(0, Math.min(1, 0.3 + (25 - v) * 0.5));
+      const tel = stepVehicle(s, { steer, throttle, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+      if (i > 120 * 2) best = Math.max(best, Math.abs(tel.latAccel) / 9.81);
+    }
+    return best;
+  };
+  const sweep = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0];
+  const gs = sweep.map(g);
+  const best = Math.max(...gs);
+  const peakAt = sweep[gs.indexOf(best)];
+  const full = gs[gs.length - 1];
+  assert.ok(best > 1.2, `the car should reach the grip limit (peak ${best.toFixed(2)} g at steer ${peakAt})`);
+  // The peak must arrive on part lock and grip must then FALL at full lock. A car that
+  // keeps getting faster the harder you turn is not modelling tyre saturation at all.
+  assert.ok(peakAt < 1.0, `peak grip should arrive before full lock (arrived at ${peakAt})`);
+  assert.ok(best > full + 0.05,
+    `grip must fall away past the limit (peak ${best.toFixed(2)} g vs ${full.toFixed(2)} g at full lock)`);
+});
+
+test('per-wheel loads exist, sum to the car weight and transfer to the outside', () => {
+  // Lateral balance is set by distributing load transfer front/rear by roll stiffness,
+  // which is impossible without per-wheel loads. The old model had a single lumped axle
+  // load, so transferring load across an axle was grip-neutral and the car's balance
+  // could not be tuned at all.
+  const s = createCarState(0, 0, 0);
+  s.vz = -25;
+  for (let i = 0; i < 120 * 4; i++) {
+    const v = Math.hypot(s.vx, s.vz);
+    const throttle = Math.max(0, Math.min(1, 0.3 + (25 - v) * 0.5));
+    stepVehicle(s, { steer: 0.35, throttle, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+  }
+  const wl = s.wheelLoads;
+  assert.equal(wl.length, 4, 'four wheel loads');
+  const total = wl.reduce((a, b) => a + b, 0);
+  const weight = carCfg.mass * carCfg.g;
+  // Aerodynamic downforce adds to the total, so allow it above but never below.
+  assert.ok(total > weight * 0.95 && total < weight * 1.6,
+    `wheel loads should sum to about the car weight (${total.toFixed(0)} vs ${weight.toFixed(0)} N)`);
+  // Steering right puts the outside (left-hand) wheels under more load.
+  assert.ok(wl[0] > wl[1] && wl[2] > wl[3],
+    `a right turn must load the left wheels (FL ${wl[0].toFixed(0)} > FR ${wl[1].toFixed(0)}, RL ${wl[2].toFixed(0)} > RR ${wl[3].toFixed(0)})`);
+
+  // And a LEFT turn must load the right-hand wheels. This is the assertion that catches
+  // a magnitude being taken where a signed value is needed: with `Math.abs(latAccel)`
+  // the transfer lands on the same side in both directions, and because the two wheels
+  // of an axle simply swap loads, every axle total -- and the car's total grip -- stays
+  // identical. Only the corner-by-corner load pattern reveals it.
+  const l = createCarState(0, 0, 0);
+  l.vz = -25;
+  for (let i = 0; i < 120 * 4; i++) {
+    const v = Math.hypot(l.vx, l.vz);
+    const throttle = Math.max(0, Math.min(1, 0.3 + (25 - v) * 0.5));
+    stepVehicle(l, { steer: -0.35, throttle, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+  }
+  const wlL = l.wheelLoads;
+  assert.ok(wlL[1] > wlL[0] && wlL[3] > wlL[2],
+    `a left turn must load the right wheels (FR ${wlL[1].toFixed(0)} > FL ${wlL[0].toFixed(0)}, RR ${wlL[3].toFixed(0)} > RL ${wlL[2].toFixed(0)})`);
+});
+
+test('roll stiffness distribution changes the balance of the car', () => {
+  // The setup knob works only if moving lateral transfer between the axles actually
+  // changes grip, which requires per-wheel load sensitivity. More front roll stiffness
+  // = more front load transfer = less front grip = more understeer.
+  const balanceAt = (rollFront) => {
+    const cfg = { ...carCfg, rollStiffnessFront: rollFront };
+    const s = createCarState(0, 0, 0);
+    s.vz = -25;
+    let tel;
+    for (let i = 0; i < 120 * 5; i++) {
+      const v = Math.hypot(s.vx, s.vz);
+      const throttle = Math.max(0, Math.min(1, 0.3 + (25 - v) * 0.5));
+      tel = stepVehicle(s, { steer: 0.3, throttle, brake: 0, handbrake: false }, DT, null, cfg, tyreCfg);
+    }
+    return Math.abs(tel.alphaF) / Math.abs(tel.alphaR);
+  };
+  const frontStiff = balanceAt(0.70);
+  const rearStiff = balanceAt(0.40);
+  assert.ok(frontStiff > rearStiff,
+    `stiffening the front should add understeer (front slip ratio ${frontStiff.toFixed(2)} vs ${rearStiff.toFixed(2)})`);
+});
+
+test('low-speed cornering is progressive, not a snap', () => {
+  // The "pendulum" complaint: a step input used to overshoot by 100%+ and take 9 s to
+  // settle. A real car takes a set in well under a second at these speeds. This is what
+  // tyre relaxation length buys, and it is why relaxation length replaced the old
+  // brute-force yaw damper.
+  const s = createCarState(0, 0, 0);
+  s.vz = -12;
+  const yaw = [];
+  for (let i = 0; i < 120 * 5; i++) {
+    // Hold speed. With fixed throttle the car accelerates from 12 m/s toward 25 and the
+    // steady-state yaw rate keeps falling, so there is no steady state to settle into and
+    // the test measured its own acceleration rather than the yaw response.
+    const v = Math.hypot(s.vx, s.vz);
+    const throttle = Math.max(0, Math.min(1, 0.3 + (12 - v) * 0.6));
+    stepVehicle(s, { steer: 0.2, throttle, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+    yaw.push(Math.abs(s.yawRate));
+  }
+  const ss = yaw.slice(-120).reduce((a, b) => a + b, 0) / 120;
+  const overshoot = (Math.max(...yaw) - ss) / ss * 100;
+  let settle = 0;
+  for (let i = yaw.length - 1; i >= 0; i--) {
+    if (Math.abs(yaw[i] - ss) > 0.05 * ss) { settle = (i + 1) * DT; break; }
+  }
+  assert.ok(overshoot < 25, `step steer at 12 m/s should not overshoot much (got ${overshoot.toFixed(0)}%)`);
+  assert.ok(settle < 1.5, `the car should take a set quickly (took ${settle.toFixed(2)} s)`);
 });

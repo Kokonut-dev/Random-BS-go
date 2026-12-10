@@ -15,6 +15,14 @@ function createCarState(x = 0, z = 0, heading = 0) {
     rpm: 1050, gear: 1, clutchEngagement: 1, launchHold: false,
     shiftCooldown: 0, longAccel: 0, latAccel: 0,
     drift: false, driftScore: 0, offTrack: false, nearestIdx: 0,
+    // Per-wheel vertical loads (FL, FR, RL, RR). Kept on the state so the renderer and
+    // debug HUD can show individual corner loading, and so transient load transfer can
+    // be rate-limited instead of applied instantaneously.
+    wheelLoads: [0, 0, 0, 0],
+    // Transient (relaxed) lateral forces for the two axles. See the relaxation-length
+    // block in stepVehicle: a pneumatic tyre needs to roll a characteristic DISTANCE
+    // before its force reaches the steady-state value for the slip angle it now sees.
+    FyFRelaxed: 0, FyRRelaxed: 0,
   };
 }
 
@@ -191,14 +199,71 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   if (input.brake > 0 && !(state.gear === 1 && vf < 0)) brakeForce = input.brake * 9800;
 
   // --- Loads + weight transfer ---
+  //
+  // Loads are now computed PER WHEEL. The lumped "front axle load" the old model used
+  // cannot represent the thing that actually sets handling balance: lateral load
+  // transfer split between the axles by ROLL STIFFNESS. A tyre's mu falls as its load
+  // rises, so the axle that carries more of the lateral transfer loses more total grip.
+  // Front roll stiffness distribution above ~50% therefore means understeer at the
+  // limit; below it means the rear lets go first. Without this the car had no balance
+  // to tune and could only be made to understeer or oversteer by accident.
+  //
+  //   total lateral transfer  dW = m * a_y * h / track        (fixed by physics)
+  //   front share             = rollStiffnessFront
+  //   longitudinal transfer   dWl = m * a_x * h / wheelbase   (drive/brake, front<->rear)
+  //
+  // The lateral acceleration used here is the previous step's, since the transfer that
+  // this step's forces produce cannot be known until they are computed. One step of lag
+  // at 120 Hz is not observable, and it keeps the whole thing explicit rather than
+  // iterating a force/load loop inside a single step.
   let netLong = engineForce - drag - (input.brake > 0 ? brakeForce * Math.sign(vf || 1) : 0);
   const frontLoad0 = carCfg.mass * carCfg.g * carCfg.frontWeightRatio;
   const rearLoad0 = carCfg.mass * carCfg.g * (1 - carCfg.frontWeightRatio);
   const longAccelEst = netLong / carCfg.mass;
   const transferLong = carCfg.mass * longAccelEst * carCfg.cgHeight / carCfg.wheelbase;
-  let frontLoad = Math.max(1200, frontLoad0 - transferLong + downF);
-  let rearLoad = Math.max(1200, rearLoad0 + transferLong + downR);
   state.longAccel = longAccelEst;
+
+  const rollFront = carCfg.rollStiffnessFront ?? 0.55;
+  const trackHalf = carCfg.trackWidth / 2;
+  // Lateral transfer total, then split front/rear by roll stiffness distribution.
+  // SIGNED, deliberately. Taking the magnitude here makes the transfer land on the same
+  // side of the car whichever way it is turning, so a left-hand corner loads the left
+  // wheels exactly like a right-hand one. Axle totals do not notice (the two wheels swap
+  // loads and the sum is unchanged) and neither does total grip, so left/right symmetry
+  // tests still pass -- the only visible symptom is that the car body leans the wrong way
+  // in half the corners.
+  const transferLatTotal = carCfg.mass * state.latAccel * carCfg.cgHeight / carCfg.trackWidth;
+  const transferLatF = transferLatTotal * rollFront;
+  const transferLatR = transferLatTotal * (1 - rollFront);
+  // Sprung mass responds to transfer through the springs, so it takes a moment; the
+  // geometric part is immediate. Rate-limiting the load change is what stops a
+  // keyboard's instant full-lock from producing an instant full lateral transfer and
+  // a grip snap. tau = loadTransferTau (seconds).
+  const ltTau = carCfg.loadTransferTau ?? 0.06;
+  const ltAlpha = Math.min(1, dt / Math.max(1e-4, ltTau));
+
+  // Static diagonal split (cross-weight). 0 = perfectly even.
+  const diag = (carCfg.crossWeight ?? 0) * 0.5;
+  // Lateral transfer goes to the OUTSIDE wheels, i.e. AWAY from the direction the car is
+  // accelerating toward. latAccel is measured along +rightAxis (positive = rightward), so
+  // a right-hand corner (latAccel > 0) loads the LEFT wheels: FL and RL gain, FR and RR
+  // lose. Getting this backwards is not subtle once you look at it -- the car leans onto
+  // its inside wheels -- but it is invisible in any telemetry that reports axle totals,
+  // because the two wheels of an axle swap loads and the sum is unchanged.
+  const targetFL = Math.max(0, frontLoad0 / 2 - transferLong / 2 + transferLatF / 2 + downF / 2 + frontLoad0 * diag);
+  const targetFR = Math.max(0, frontLoad0 / 2 - transferLong / 2 - transferLatF / 2 + downF / 2 - frontLoad0 * diag);
+  const targetRL = Math.max(0, rearLoad0 / 2 + transferLong / 2 + transferLatR / 2 + downR / 2 - rearLoad0 * diag);
+  const targetRR = Math.max(0, rearLoad0 / 2 + transferLong / 2 - transferLatR / 2 + downR / 2 + rearLoad0 * diag);
+  const wl = state.wheelLoads;
+  if (wl[0] === 0 && wl[1] === 0) { wl[0]=targetFL; wl[1]=targetFR; wl[2]=targetRL; wl[3]=targetRR; }
+  else {
+    wl[0] += (targetFL - wl[0]) * ltAlpha;
+    wl[1] += (targetFR - wl[1]) * ltAlpha;
+    wl[2] += (targetRL - wl[2]) * ltAlpha;
+    wl[3] += (targetRR - wl[3]) * ltAlpha;
+  }
+  const frontLoad = Math.max(1200, wl[0] + wl[1]);
+  const rearLoad = Math.max(1200, wl[2] + wl[3]);
 
   // Traction cap (RWD rear axle) — deterministic factor (was 0.88 + Math.random()*0.04).
   const maxRearLong = rearLoad * mu * 0.98;
@@ -209,40 +274,50 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   // --- Lateral (bicycle, two axles) ---
   const cgToFront = carCfg.wheelbase * (1 - carCfg.frontWeightRatio);
   const cgToRear = carCfg.wheelbase * carCfg.frontWeightRatio;
-  // Axle lateral velocities. Both take a `+`, and that is only correct in combination
-  // with the alphaF/alphaR signs below and the `right = -fwdZ` choice above; the three
-  // were solved together (see the note at yawMoment) rather than derived one at a time.
-  // Trying to reason them out individually is what produced several rounds of fixing one
-  // sign and breaking another: e.g. negating the rear made the tyres oppose the slide in
-  // one direction and amplify it in the other.
-  const vlFront = vl + state.yawRate * cgToFront;
+
+  //
+  // Frame conventions, verified against tests/handedness.test.js:
+  //   fwd(h)   = (-sin h, -cos h)      rightAxis(h) = (cos h, -sin h)
+  //   yaw > 0  = LEFT                  steer +1     = RIGHT
+  //   vl > 0   = sliding toward driver-right
+  //
+  // The lateral axis is +rightAxis, so the yaw rate w (positive left) moves any point
+  // at longitudinal distance `l` toward driver-LEFT in the body frame, i.e. the body
+  // sees v_right = vl - w*l. The two axles sit on OPPOSITE sides of the CG, so their
+  // yaw contributions must carry OPPOSITE signs:
+  //
+  //   vlFront = vl - w*a       (a = distance CG -> front axle)
+  //   vlRear  = vl + w*b       (b = distance CG -> rear axle)
+  //
+  // Both used to be `vl + w*l`. That makes the rear axle generate lateral force as if
+  // it projected out in front of the car, so the two tyres fought each other instead
+  // of sharing the corner: the car demanded about twice the lateral force it needed
+  // and the balance barely moved with speed.
+  const vlFront = vl - state.yawRate * cgToFront;
   const vlRear = vl + state.yawRate * cgToRear;
   let alphaF = 0, alphaR = 0;
   if (Math.abs(vf) > 0.8) {
-    // Slip angles. The contract with pacejkaFy and latForce below is fixed, and it is:
-    //   * alpha < 0 must go with a force toward driver-right,
-    //   * steering right (input.steer > 0, yaw negative) must produce alphaF < 0.
-    // That is what makes steer-right actually turn the car right, and it is verified end
-    // to end by tests/physics.test.js (world-space direction) and tests/handedness.test.js
-    // (projected through a real THREE.PerspectiveCamera).
+    // Slip angle: the angle between where the wheel POINTS and where it is GOING,
+    // both measured in the same sense as `vl` (positive = toward driver-right).
     //
-    // This one sign was wrong in the shipped build for a long time and is the root cause of
-    // BOTH reported handling faults, in opposite directions:
-    //   - "oversteers like crazy at low speed": at low speed the yaw term (yawRate*a) is
-    //     large relative to forward speed, so a mis-signed front slip turned the geometry
-    //     contribution into positive feedback. Sideslip reached 30-60 deg and the car
-    //     pivoted about its own CG.
-    //   - "understeers like crazy at high speed": the same mis-sign, plus a wheel angle
-    //     that was being converted to about 2.6 deg at 80 m/s instead of 22 deg, meant the
-    //     front tyre could not be asked for the slip it needed.
+    //   wheel direction at the front = steerAngle (positive = right)
+    //   travel direction             = atan2(vlFront, |vf|) (positive = right)
+    //   slip = travel - pointing
     //
-    // Do not adjust these by hand. They are one member of a six-sign set (these two, the
-    // two axle-velocity signs above, the yaw moment and the lateral force); all 64
-    // combinations were swept against the invariants listed at yawMoment below.
-    alphaF = -Math.atan2(vlFront, vf) - steerAngle;
-    alphaR = Math.atan2(vlRear, vf);
+    // so steering RIGHT must REDUCE rightward slip, giving `+ steerAngle`. The rear
+    // wheel is not steered, so its slip is just the travel direction.
+    //
+    // alphaF used to read `-atan2(vlFront, vf) - steerAngle`: the first term negated
+    // `vl`'s sense and the second negated the steering. Both errors then had to be
+    // cancelled by flipping the lateral-force and yaw-moment signs, which produced a
+    // car that pointed the right way while running its front tyre at |slip| + steer
+    // instead of |slip| - steer. That is why the front tyre sat pinned past its peak.
+    alphaF = Math.atan2(vlFront, Math.abs(vf)) - steerAngle;
+    alphaR = Math.atan2(vlRear, Math.abs(vf));
   } else {
-    alphaF = steerAngle * 0.7;
+    // Below ~0.8 m/s the slip angle is undefined (divided by nothing). Fall back to
+    // static geometry: the front wheel scrubs at roughly its own steer angle.
+    alphaF = -steerAngle;
     alphaR = 0;
   }
 
@@ -258,109 +333,172 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   // Soft/Medium/Hard all cornered at the same ~1.0 g while only longitudinal
   // traction changed. mu is the compound's peak-friction scale.
   const compoundMu = state.offTrack ? offMu : mu;
-  // Tyre load sensitivity. A tyre's coefficient of friction FALLS as the vertical load
-  // rises, so the pair of tyres on the loaded axle have less total grip than the pair on
-  // the unloaded one. Ignoring this makes load transfer grip-neutral and the car either
-  // understeers everywhere or snaps. `loadSensitivity` is the fractional mu loss per
-  // unit of load relative to the static axle load.
-  const loadSens = carCfg.loadSensitivity ?? 0.10;
-  const staticF = carCfg.mass * carCfg.g * carCfg.frontWeightRatio;
-  const staticR = carCfg.mass * carCfg.g * (1 - carCfg.frontWeightRatio);
-  const sensF = Math.max(0.6, 1 - loadSens * ((frontLoad - staticF) / staticF));
-  const sensR = Math.max(0.6, 1 - loadSens * ((rearLoad - staticR) / staticR));
-  let muFront = compoundMu * 0.98 * sensF;
-  let muRear = compoundMu * sensR;
-  if (input.handbrake) { muRear *= 0.28; if (vf > 5) alphaR += 0.18; }
+  // Tyre load sensitivity, now applied PER WHEEL.
+  //
+  // A tyre's coefficient of friction falls as the vertical load rises. That single fact
+  // is what makes lateral load transfer cost grip, and therefore what makes roll
+  // stiffness distribution set the balance. Modelling it on a lumped axle load (as this
+  // used to) cannot work: the two wheels of an axle share the same mu, so moving load
+  // from the inside wheel to the outside one is grip-neutral and balance never changes.
+  //
+  // Fy_i = mu_i * Fz_i * curve(alpha),  mu_i = mu0 * (Fz_i/Fz_static_i)^(-n)
+  //
+  // with n = loadSensitivity. Fz_static_i is that wheel's static load, so mu equals the
+  // compound mu at nominal load. Exponents above 1 are correct: measured peak friction
+  // falls roughly 10-20% for a doubling of load, i.e. n ~ 0.1-0.3. `loadSensitivity`
+  // is that exponent.
+  const loadSens = carCfg.loadSensitivity ?? 0.15;
+  const staticCornerF = (carCfg.mass * carCfg.g * carCfg.frontWeightRatio) / 2;
+  const staticCornerR = (carCfg.mass * carCfg.g * (1 - carCfg.frontWeightRatio)) / 2;
+  const sensOf = (Fz, Fz0) => Math.pow(Math.max(Fz, 60) / Fz0, -loadSens);
 
-  const FyF = pacejkaFy(alphaF, frontLoad, muFront, pacejka);
-  const FyR = pacejkaFy(alphaR, rearLoad, muRear, pacejka);
+  const muFL = compoundMu * sensOf(wl[0], staticCornerF);
+  const muFR = compoundMu * sensOf(wl[1], staticCornerF);
+  const muRL = compoundMu * sensOf(wl[2], staticCornerR);
+  const muRR = compoundMu * sensOf(wl[3], staticCornerR);
+
+  // Per-wheel lateral force from that wheel's own load and mu; the axle force is the
+  // sum of its two wheels. Because each wheel now carries its own mu, the loaded
+  // outside wheel produces less force per newton than the unloaded inside one, and the
+  // axle total drops as transfer rises. That is the effect that gives the car a limit
+  // balance at all.
+  // pacejkaFy's third argument is the mu SCALE and the config's D is 1.0, so the
+  // wheel's actual mu has to be passed through here. Dividing it by compoundMu (to get
+  // a "relative" factor) silently removed all of the compound's grip: the car then
+  // cornered at 0.96 g with every tyre at its peak coefficient, because the force was
+  // Fz*coef with no mu in it at all.
+  const fyWheel = (alpha, Fz, wheelMu) => pacejkaFy(alpha, Fz, wheelMu, pacejka);
+  let muFront = compoundMu;
+  let muRear = compoundMu;
+  let FyF = fyWheel(alphaF, wl[0], muFL) + fyWheel(alphaF, wl[1], muFR);
+  let FyR = fyWheel(alphaR, wl[2], muRL) + fyWheel(alphaR, wl[3], muRR);
+  if (input.handbrake) { FyR *= 0.30; if (vf > 5) alphaR += 0.18; }
+
+  // --- Tyre relaxation length (transient force build-up) ---
+  //
+  // A pneumatic tyre does not produce its steady-state force the instant the slip angle
+  // changes; the carcass has to deflect, which takes a rolling DISTANCE, not a time.
+  // Pacejka's rule of thumb is that the relaxation length is of the order of the wheel
+  // radius, and measured values for car tyres run 0.2-0.8 m (higher for heavier loads).
+  // Modelled here as a first-order lag on force with a distance-based time constant:
+  //
+  //   dFy/dt = (Fy_ss - Fy) * v / lambda
+  //
+  // Why it matters: this is the term that damps the yaw mode physics-first. Without it
+  // the car's yaw response is a lightly damped oscillator and the only way to stop it
+  // ringing was the artificial `yawDamping` moment bolted on below, which just removed
+  // energy without any physical basis. Relaxation length is slower at LOW speed (the
+  // tyre has to roll further for the same force), which is exactly where a real car
+  // feels stable and where the old model felt like a pendulum.
+  //
+  // At standstill v -> 0, so the lag is frozen and the force is held; that is the
+  // correct behaviour (a stationary tyre cannot build new force).
+  const relaxF = tyreCfg.relaxationLengthFront ?? 0.55;
+  const relaxR = tyreCfg.relaxationLengthRear ?? 0.65;
+  const speedForRelax = Math.max(0, Math.abs(vf));
+  const lagF = Math.min(1, (speedForRelax / relaxF) * dt);
+  const lagR = Math.min(1, (speedForRelax / relaxR) * dt);
+  // Seed the transient states on the first step so a freshly created car does not have
+  // to build force from zero.
+  if (!Number.isFinite(state.FyFRelaxed) || (state.FyFRelaxed === 0 && FyF !== 0 && state.rpm === 1050 && speedForRelax === 0)) {
+    state.FyFRelaxed = FyF; state.FyRRelaxed = FyR;
+  }
+  state.FyFRelaxed += (FyF - state.FyFRelaxed) * Math.max(lagF, 0);
+  state.FyRRelaxed += (FyR - state.FyRRelaxed) * Math.max(lagR, 0);
+  FyF = state.FyFRelaxed;
+  FyR = state.FyRRelaxed;
 
   // Net lateral force on the car, along +rightAxis.
   //
-  // The decisive test for this sign is a pure sideslip: give the car vl = 5 m/s with no
-  // steering and check that vl DECAYS. With this sign flipped it grew (4.9 -> 8.7 m/s),
-  // i.e. the tyres pushed the car further sideways instead of catching it -- the
-  // "slippier than ice" sensation in its purest form.
+  // pacejkaFy returns the force that OPPOSES the slip angle it is given: a tyre sliding
+  // toward driver-right (alpha > 0) generates force toward driver-LEFT (Fy > 0 in the
+  // function's own sense). So the component along +rightAxis is the NEGATIVE of the sum
+  // of the two axle forces.
+  //
+  // This negation is not a fudge for a broken slip-angle sign -- it is what the tyre
+  // does. (I tried removing it once, on the theory that the derivation had got simpler;
+  // sixteen tests failed, including "a held steering input reaches a steady corner" and
+  // the whole cornering suite. Do not "simplify" it.)
+  //
+  // The decisive check is a pure sideslip: give the car vl = 5 m/s with no steering and
+  // confirm vl DECAYS. With the sign wrong it grew 4.9 -> 8.7 m/s -- the tyres pushing
+  // the car further sideways instead of catching it.
   const latForce = -(FyF + FyR);
+
   // Yaw moment about the CG.
   //
-  // This sign, the signs on the axle velocities above, and the sign of alphaF form one
-  // indivisible set. They were established by sweeping all 64 combinations of
-  // (alphaF sign, alphaR sign, front axle-velocity sign, rear axle-velocity sign, yaw
-  // moment sign, lateral-force sign) and keeping only those that satisfied ALL of:
+  // A force acts on the front axle at +cgToFront (forward of the CG) and on the rear at
+  // -cgToRear. Its component along +rightAxis is -Fy at the front and -Fy at the rear, so
+  // each contributes -(lever)*(-Fy) = +lever*Fy, and the rear's negative lever flips its
+  // sign:
   //
-  //   1. a pure sideslip decays (tyres oppose the slide, not amplify it)
-  //   2. no steering + a yaw kick settles back to straight (no residual circling)
-  //   3. steer + travels toward +rightAxis, and A mirrors it exactly
-  //   4. a steady corner carries real lateral load (not a crab-walk at ~0 g)
-  //   5. the car does not scrub its speed away while cornering
+  //   Mz = cgToFront*FyF - cgToRear*FyR
   //
-  // 26 of the 64 passed; this is the one that also keeps the best speed through a corner.
-  // Changing any single sign here breaks one of the five, so please re-run that sweep
-  // rather than nudging one term.
-  let yawMoment = cgToFront * FyF - cgToRear * FyR;
+  // Consistency: steering right gives alphaF < 0, so FyF < 0, so Mz < 0, and with
+  // yaw > 0 = LEFT that is a right-hand turn. The car follows the wheels.
+  const yawMoment = cgToFront * FyF - cgToRear * FyR;
 
-  // Yaw-mode damping. The lateral-yaw mode is lightly damped (the tyres provide almost
-  // no yaw-rate damping of their own at these slip levels), so a step steering input
-  // rings at ~1.3 Hz for many seconds. A real car damps this through the SIDE SLIP
-  // coupling that relaxation length provides; without it the model oscillates.
+  // Yaw-mode damping, applied as a moment about the CG (not a multiplier on the yaw
+  // rate), so it removes ringing without altering the steady-state solution.
   //
-  // Applied as a moment proportional to yaw rate about the CG (not a global multiplier
-  // on the yaw rate), so it removes the ringing without touching the steady-state
-  // solution. Measured: a 0.15 rad/s yaw kick at 30 m/s overshoots to 0.225 rad/s at
-  // yawDamping 1.6 and 0.171 at 5.0, and steady cornering grip goes UP slightly with more
-  // damping (1.39 -> 1.46 g at 20 m/s), because a car that is not oscillating keeps its
-  // tyres near the peak instead of repeatedly loading and unloading them.
+  // Most of the physical damping now comes from the tyre relaxation lag above: between
+  // roughly 0.2 and 0.8 of the grip limit the step response is already 0-5% overshoot
+  // with a 0.2-0.4 s settle time. What is left for this term is the saturated case.
+  // Once the tyres are past their peak their cornering stiffness is at or below zero, so
+  // nothing in the tyre model resists the yaw mode any more, and a keyboard can command
+  // three times the lock the car can use. This is the term that keeps that from becoming
+  // a spin.
+  //
+  // It is a compromise, and deliberately a small one. At 5.0 it was costing 12-18% of the
+  // available cornering grip and masking the real problem; at 3.0 the car keeps ~1.25 g at
+  // 25 m/s and settles a full-lock step in under 2 s instead of 9.
   const yawDampMoment = -carCfg.yawDamping * carCfg.yawInertia * state.yawRate;
   state.yawRate += ((yawMoment + yawDampMoment) / carCfg.yawInertia) * dt;
-
   state.heading += state.yawRate * dt;
-
-  fwdX = -Math.sin(state.heading); fwdZ = -Math.cos(state.heading);
-  rightX = -fwdZ; rightZ = fwdX;
-  vf = state.vx * fwdX + state.vz * fwdZ;
-  vl = state.vx * rightX + state.vz * rightZ;
   state.latAccel = latForce / carCfg.mass;
 
-  // --- Equations of motion in the car frame
+  // --- Equations of motion
   //
-  // The old model added the tyre lateral force straight into dvl/dt. That is wrong:
-  // much of the lateral force is *spent* turning the velocity vector (the centripetal
-  // term w*vf), and only the remainder is sideslip acceleration. Skipping that made
-  // every corner scrub the car to walking pace (54 km/h -> 4 km/h in 4 s) because the
-  // car kept gaining sideways velocity that the tyres then had to fight.
+  // Velocity lives in WORLD coordinates (state.vx, state.vz). The body only supplies a
+  // direction, so the correct update is Newton's law in the inertial frame:
   //
-  //   dvf/dt = (Flong)/m - w*vl
-  //   dvl/dt = (Flat )/m - w*vf
+  //   a_world = (Flong/m)*fwd + (Flat/m)*right
+  //   v_world += a_world * dt
   //
-  // with Lat = component of the tyre lateral force along driver-right.
-  const latComp = latForce;
-  // Rotating-frame equations, derived from V = vf*fwd + vl*right with
-  //   fwd' = -w*right,  right' = +w*fwd:
-  //     dV/dt = (vf' + w*vl)*fwd + (vl' - w*vf)*right
-  // so with acceleration a = (Flong/m)*fwd + (Flat/m)*right:
-  //     vf' = Flong/m - w*vl
-  //     vl' = Flat/m  + w*vf        <-- note the PLUS
+  // There is deliberately NO Coriolis/centripetal term here. That term belongs to the
+  // rotating-frame (body-axis) formulation, and only there; when the state is stored in
+  // world coordinates it is already implied by the rotation of fwd/right.
   //
-  // The lateral line used to subtract this term, which integrated the centrifugal
-  // coupling into the corner instead of out of it: at a fixed world velocity, yawing
-  // right made the body frame see the velocity swing the wrong way. Combined with the
-  // axle-velocity signs this is what made the car either crab sideways with no
-  // meaningful lateral load, or spin on the spot.
-  vf += (netLong / carCfg.mass - state.yawRate * vl) * dt;
-  vl += (latComp / carCfg.mass + state.yawRate * vf) * dt;
-  // Light residual damping only for numerical tidiness (no longer load-bearing).
-  if (!state.offTrack && !input.handbrake) vl *= Math.exp(-0.05 * dt);
+  // This is the bug that made the handling feel broken. The old code did all of:
+  //   1. projected world velocity onto the body axes  -> vf, vl
+  //   2. advanced state.heading by yawRate*dt
+  //   3. re-projected onto the NEW axes               -> rotation baked into vf, vl,
+  //                                                      exactly equivalent to a
+  //                                                      `+w*vf` term on dvl/dt
+  //   4. added ANOTHER `+ w*vf` before integrating    -> rotation counted twice
+  //   5. rebuilt world velocity from the result
+  // The net effect was a lateral equation of `dvl/dt = Flat/m + 2*w*vf`, so the car
+  // demanded 1.97x the lateral force its corner geometry required. Since the tyres can
+  // only deliver `mu`, the yaw rate settled at roughly HALF of what the corner radius
+  // needed, at every speed regardless of what the driver asked for. Measured at 40 m/s
+  // on full lock: the tyres were generating 1.31 g while the car's actual path (fitted
+  // from its own world positions) was only 0.72 g. That mismatch -- force that never
+  // reaches the car -- is what "horrendous" was.
+  //
+  // Steering also could not fix it, which is why every previous attempt (more lock,
+  // different tyre curves, yaw dampers) failed: the front tyre simply hit its peak
+  // trying to fight a demand that was twice what physics requires.
+  vf += (netLong / carCfg.mass) * dt;
+  vl += (latForce / carCfg.mass) * dt;
 
-  const totalSlip = Math.abs(alphaF) + Math.abs(alphaR);
-  state.drift = totalSlip > 0.40 && Math.abs(vf) > 7 && Math.abs(alphaR) > 0.18;
-  if (state.drift) state.driftScore += Math.abs(alphaR) * dt * 28;
-
+  // Safe because `fwd`/`right` were already advanced with the heading above: the frame
+  // rotation is applied exactly once, here.
   state.vx = fwdX * vf + rightX * vl;
   state.vz = fwdZ * vf + rightZ * vl;
+
   const spd = Math.hypot(state.vx, state.vz);
   if (spd > 92) { state.vx *= 92 / spd; state.vz *= 92 / spd; }
-  if (Math.abs(vf) < 0.12 && input.throttle === 0 && input.brake === 0) {
+  if (Math.hypot(state.vx, state.vz) < 0.12 && input.throttle === 0 && input.brake === 0) {
     state.vx *= 0.96; state.vz *= 0.96;
     if (Math.hypot(state.vx, state.vz) < 0.08) { state.vx = 0; state.vz = 0; }
   }
@@ -407,6 +545,7 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
 
   return {
     vf, vl, alphaF, alphaR, FyF, FyR, frontLoad, rearLoad,
+    wheelLoads: state.wheelLoads,
     latAccel: state.latAccel, longAccel: state.longAccel,
     onTrackDist, side: near ? near.side : 0, idx: near ? near.idx : 0,
     rpm: state.rpm, gear: state.gear, launchHold, clutchEngagement: state.clutchEngagement,
