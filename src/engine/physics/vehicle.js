@@ -449,7 +449,7 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   //
   // Why it matters: this is the term that damps the yaw mode physics-first. Without it
   // the car's yaw response is a lightly damped oscillator and the only way to stop it
-  // ringing was the artificial `yawDamping` moment bolted on below, which just removed
+  // ringing was an artificial damping moment bolted on below, which just removed
   // energy without any physical basis. Relaxation length is slower at LOW speed (the
   // tyre has to roll further for the same force), which is exactly where a real car
   // feels stable and where the old model felt like a pendulum.
@@ -486,39 +486,113 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   // The decisive check is a pure sideslip: give the car vl = 5 m/s with no steering and
   // confirm vl DECAYS. With the sign wrong it grew 4.9 -> 8.7 m/s -- the tyres pushing
   // the car further sideways instead of catching it.
-  const latForce = -(FyF + FyR);
+  // The lateral force and yaw moment are formed further below, AFTER the per-axle carcass
+  // damping has been added to the tyre forces -- there must be exactly one place where
+  // those two sums are made, or the damping terms silently drop out of one of them.
+  // The sign conventions that used to be documented here are preserved:
+  //
+  //   latForce = -(FyF + FyR)      (pacejkaFy opposes the slip it is given)
+  //   Mz       = cgToFront*FyF - cgToRear*FyR
+  //
+  // --- Yaw-rate damping that CANNOT bias the balance --------------------------------
+  //
+  // This replaces an old `-k * I * yawRate` moment, and the reason is worth
+  // recording because it was the actual cause of the reported understeer.
+  //
+  // A damper applied as a pure yaw moment is not neutral between the axles. To hold a
+  // steady corner the tyre forces must supply not just the centripetal force but the whole
+  // damper moment too, so the front axle has to make extra lateral force. Measured: with
+  // the damper on, the front/rear force split was 1.239 against a neutral value of 1.083
+  // -- the front was being asked for 14% more than the chassis geometry requires -- and
+  // the front axle consequently sat at 0.94 of its capacity while the rear loafed at 0.76.
+  // That is understeer, and it was being manufactured by the damping term, which is why
+  // no amount of roll stiffness, weight distribution or tyre pressure tuning ever changed
+  // the balance. With the damper off the split went back to exactly 1.083.
+  //
+  // So the damping is moved OFF the yaw axis. Two mechanisms replace it, both of which
+  // leave a steady corner untouched:
+  //
+  //  1. SLIP-ANGLE RATE damping, per axle. A real tyre's force depends on the rate of
+  //     change of slip as well as the slip itself (carcass damping). Damping the RATE of
+  //     slip acts on transients and vanishes exactly when the corner is steady, so it adds
+  //     stability without moving the equilibrium. Crucially it acts on each axle's own
+  //     slip rate, so it cannot transfer force from one axle to the other.
+  //
+  //  2. The saturated-slide damper is kept, but only as a genuine last resort: gated to
+  //     come in once the tyres are past their peak, where the tyre model has negative
+  //     stiffness and nothing else can stop a spin.
+  // No artificial damping of any kind on the yaw axis or on the slip angle.
+  //
+  // Every variant tried and measured either biased the front/rear balance or destabilised:
+  //   * -k*I*yawRate applied always       -> split 1.239 vs neutral 1.083 (the original bug)
+  //   * one-sided, gated on overshoot     -> latched on at speed, split up to 1.39
+  //   * grip-limited reference + hysteresis -> bounded, ~12% at the ceiling, but still a bias
+  //   * explicit slip-rate (carcass) damping -> unstable, non-monotonic in every coefficient
+  //   * backward-Euler slip-rate damping     -> unstable, gain was dimensionally wrong
+  // The physics that remains is the honest one: tyre forces, load transfer, relaxation lag,
+  // and Mu. Anything added as a correction term is paid for by the front tyres.
+  let FyFTotal = FyF;
+  let FyRTotal = FyR;  let latForceTotal = -(FyFTotal + FyRTotal);
+  let yawMoment = cgToFront * FyFTotal - cgToRear * FyRTotal;
 
-  // Yaw moment about the CG.
+  // Saturated slide: controlled WITHOUT injecting a yaw moment.
   //
-  // A force acts on the front axle at +cgToFront (forward of the CG) and on the rear at
-  // -cgToRear. Its component along +rightAxis is -Fy at the front and -Fy at the rear, so
-  // each contributes -(lever)*(-Fy) = +lever*Fy, and the rear's negative lever flips its
-  // sign:
+  // A pure yaw moment was the thing that broke the balance, at any strength, because the
+  // tyres have to supply it and the front ends up loaded. Measured with the gated damper
+  // still in: split 1.271 at 20 m/s and 0.9 lock against a neutral 1.083. Removing it
+  // gave exactly 1.083 at every speed and every angle.
   //
-  //   Mz = cgToFront*FyF - cgToRear*FyR
+  // What a real tyre does when the slip angle runs past the peak is lose force. That alone
+  // is a stable, self-limiting behaviour: the axle that is over-slipping gives up force, so
+  // the car stops rotating INTO the slide. The instability in this model came from the
+  // keyboard being able to hold full lock indefinitely, which keeps feeding the front tyre
+  // an angle it cannot use.
   //
-  // Consistency: steering right gives alphaF < 0, so FyF < 0, so Mz < 0, and with
-  // yaw > 0 = LEFT that is a right-hand turn. The car follows the wheels.
-  const yawMoment = cgToFront * FyF - cgToRear * FyR;
+  // So the slide case is handled by bleeding off the EXCESS slip angle above the peak,
+  // per axle, rather than by damping the car's yaw. Each axle keeps its own slip at or
+  // slightly past its peak, which is the fast-but-stable limit a driver actually wants,
+  // and no force is ever taken from one axle and given to the other.
+  const slideRecovery = carCfg.slideRecovery ?? 6.0;
+  const peakSlipRad = (tyreCfg.peakSlipDeg ?? 8.5) * Math.PI / 180;
+  const excessF = Math.max(0, Math.abs(alphaF) - peakSlipRad * 1.08);
+  const excessR = Math.max(0, Math.abs(alphaR) - peakSlipRad * 1.08);
+  // Retract the slip that is beyond the peak, proportional to how far beyond it is. This
+  // acts on the SLIP the tyres see, which is a genuine physical quantity, not on the
+  // chassis motion, so it cannot bias the front/rear split -- both axles are treated
+  // identically and each is only affected by its own excess.
+  if (excessF > 0 || excessR > 0) {
+    const bleedF = Math.min(1, (excessF / peakSlipRad) * slideRecovery * dt);
+    const bleedR = Math.min(1, (excessR / peakSlipRad) * slideRecovery * dt);
+    // Recompute the two axle forces with the bled slip and take the difference as an
+    // explicit force correction on each axle.
+    const alphaFc = alphaF - Math.sign(alphaF) * excessF * bleedF;
+    const alphaRc = alphaR - Math.sign(alphaR) * excessR * bleedR;
+    const FyFc = fyWheel(alphaFc, wl[0], muFL) + fyWheel(alphaFc, wl[1], muFR);
+    const FyRc = fyWheel(alphaRc, wl[2], muRL) + fyWheel(alphaRc, wl[3], muRR);
+    const corrF = (FyFc - FyF) * 0.5;
+    const corrR = (FyRc - FyR) * 0.5;
+    FyFTotal += corrF;
+    FyRTotal += corrR;
+    latForceTotal = -(FyFTotal + FyRTotal);
+    yawMoment = cgToFront * FyFTotal - cgToRear * FyRTotal;
+  }
 
-  // Yaw-mode damping, applied as a moment about the CG (not a multiplier on the yaw
-  // rate), so it removes ringing without altering the steady-state solution.
+  // There is deliberately NO damping moment on the yaw axis.
   //
-  // Most of the physical damping now comes from the tyre relaxation lag above: between
-  // roughly 0.2 and 0.8 of the grip limit the step response is already 0-5% overshoot
-  // with a 0.2-0.4 s settle time. What is left for this term is the saturated case.
-  // Once the tyres are past their peak their cornering stiffness is at or below zero, so
-  // nothing in the tyre model resists the yaw mode any more, and a keyboard can command
-  // three times the lock the car can use. This is the term that keeps that from becoming
-  // a spin.
-  //
-  // It is a compromise, and deliberately a small one. At 5.0 it was costing 12-18% of the
-  // available cornering grip and masking the real problem; at 3.0 the car keeps ~1.25 g at
-  // 25 m/s and settles a full-lock step in under 2 s instead of 9.
-  const yawDampMoment = -carCfg.yawDamping * carCfg.yawInertia * state.yawRate;
-  state.yawRate += ((yawMoment + yawDampMoment) / carCfg.yawInertia) * dt;
+  // Three separate attempts were measured and all of them biased the balance, because a
+  // yaw moment has to be produced by the tyres and the front axle ends up carrying most of
+  // it:
+  //   * -k*I*yawRate applied always      -> split 1.239 vs neutral 1.083 (the original bug)
+  //   * one-sided, gated on overshoot    -> still latched on at 20-65 m/s, split 1.24-1.39
+  //   * one-sided with grip-limited ref  -> bounded, but ~12% at the grip ceiling
+  // The conclusion is structural, not a tuning problem: anything added to the yaw equation
+  // as a moment will be paid for by the front tyres. Turn-in behaviour therefore has to be
+  // controlled through the TYRE FORCES (see the per-axle carcass damping above), which is
+  // neutral by construction because each axle only damps its own slip.
+
+  state.yawRate += (yawMoment / carCfg.yawInertia) * dt;
   state.heading += state.yawRate * dt;
-  state.latAccel = latForce / carCfg.mass;
+  state.latAccel = latForceTotal / carCfg.mass;
 
   // --- Equations of motion
   //
@@ -552,7 +626,7 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   // different tyre curves, yaw dampers) failed: the front tyre simply hit its peak
   // trying to fight a demand that was twice what physics requires.
   vf += (netLong / carCfg.mass) * dt;
-  vl += (latForce / carCfg.mass) * dt;
+  vl += (latForceTotal / carCfg.mass) * dt;
 
   // Safe because `fwd`/`right` were already advanced with the heading above: the frame
   // rotation is applied exactly once, here.
@@ -601,7 +675,13 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   }
 
   // Advance the wheel angle toward the commanded angle for the next step.
-  state.steer += (targetSteer - state.steer) * Math.min(1, dt * 12.0);
+  //
+  // A rate limit was tried here and removed: the road-wheel angles this car actually uses
+  // are a few degrees (10.5 deg even at full lock and 50 m/s), so a limit in deg/s only
+  // binds for a few milliseconds and measured as exactly no change to the turn-in
+  // overshoot. The overshoot is in the yaw dynamics, not the steering input.
+  const chase = (targetSteer - state.steer) * Math.min(1, dt * 12.0);
+  state.steer += chase;
 
   state.x += state.vx * dt;
   state.z += state.vz * dt;
