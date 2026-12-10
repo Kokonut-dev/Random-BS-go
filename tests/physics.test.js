@@ -804,17 +804,18 @@ test('turn-in: the car takes a set without snapping past its steady state', () =
     return { overshoot: (peak - ss) / Math.max(1e-9, ss) * 100, ss, t63 };
   };
   //
-  // Scope is deliberately the LINEAR region. With no artificial damping left in the model
-  // the turn-in in that region settles cleanly, but a hard lock at high speed still
-  // overshoots badly (up to ~1800% at 65 m/s and 0.9 lock). That is real and is NOT fixed:
-  // the tyre is being driven from zero slip to far past its peak in about 0.1 s, and no
-  // amount of yaw-moment damping helps without re-introducing the balance bias that was
-  // the original complaint. Recorded here so the remaining defect is visible in the suite
-  // rather than quietly absorbed by a loose threshold.
-  // Measured range with the damping removed: 2-96% up to 50 m/s, and 76%/234% at 65 m/s.
-  // The bound is set to catch a regression back toward the old permanent-damper behaviour
-  // (which held the steady state down and looked "clean" while understeering), not to
-  // pretend the high-speed figure is good.
+  // NOTE on this metric. `overshoot` here compares the peak against the mean of the last
+  // 20 samples, which is only meaningful if the car has actually SETTLED. For two rounds it
+  // had not: the response at speed was a sustained limit cycle, not a one-off overshoot, so
+  // the "steady state" was a moving average and every figure this test printed was noise
+  // (peaks of 1853%, 869%, 257%... depending only on which slice happened to be averaged).
+  // The real defect was steering geometry, not damping: 20 deg of lock drove the front to a
+  // time-averaged 12 deg of slip against a tyre that peaks at 8.6 deg, so it worked on the
+  // falling branch where its incremental cornering stiffness is NEGATIVE (-1736 N/rad
+  // measured, against +6390 at the rear) and the yaw mode had almost no damping left.
+  // Lock is now shaped by speed with a super-linear falloff (see maxSteerAngleDeg /
+  // steerFalloff / steerFalloffExp), keeping the front on the rising branch.
+  // The limit-cycle regression test below is the one that actually guards the behaviour.
   for (const speed of [20, 35, 50, 65]) {
     const cap = speed > 60 ? 260 : 110;
     for (const steer of [0.3, 0.6]) {
@@ -824,6 +825,61 @@ test('turn-in: the car takes a set without snapping past its steady state', () =
       assert.ok(r.t63 < 260,
         `the car must still respond quickly (63% of steady state after ${r.t63.toFixed(0)} ms)`);
       assert.ok(r.ss > 0.05, 'it must actually be cornering');
+    }
+  }
+});
+
+test('turn-in: a held corner settles instead of hunting (no limit cycle)', () => {
+  // The regression test for the actual defect, which every earlier test missed.
+  //
+  // Chasing the understeer complaint, two rounds of work tried to cure a "200-300%
+  // overshoot", but there was no overshoot to cure: the yaw response never settled at all.
+  // Measure it properly -- hold the corner for 8 s and look at the SPREAD of |yawRate| over
+  // the final second (sd/mean), plus how long the signal takes to stop moving.
+  //
+  // Numbers are relative spread, so 0.00 means dead steady and 0.20 means it swings +/-20%.
+  // Before the steering fix the range was 0.11 at 35 m/s up to 0.22 at 65 m/s (a visible
+  // 1.25 Hz weave the driver felt as the car gathering itself up over and over). The worst
+  // case is now 0.033, and 65 m/s at full lock went from 0.21 to 0.002.
+  //
+  // The threshold is deliberately tighter than the old numbers so a regression is loud,
+  // but loose enough not to demand a perfectly dead signal at 35 m/s / 0.9 lock, where a
+  // small residual is physically expected as the tyre runs near its peak.
+  const hold = (speed, steer, secs = 8) => {
+    const s = createCarState(0, 0, 0);
+    s.vz = -speed;
+    const off = { steer: 0, throttle: 0, brake: 0, handbrake: false };
+    for (let i = 0; i < 120; i++) stepVehicle(s, off, DT, null, carCfg, tyreCfg);
+    const y = [], t = [];
+    for (let i = 0; i < secs / DT; i++) {
+      const v = Math.hypot(s.vx, s.vz);
+      const err = speed - v;
+      stepVehicle(s, {
+        steer: i * DT > 0.4 ? steer : 0,
+        throttle: Math.max(0, Math.min(1, 0.3 + err * 0.5)),
+        brake: Math.max(0, Math.min(1, -err * 0.12)),
+        handbrake: false,
+      }, DT, null, carCfg, tyreCfg);
+      if (i * DT > 0.4) { y.push(Math.abs(s.yawRate)); t.push(i * DT - 0.4); }
+    }
+    const tail = y.slice(-120);
+    const mean = tail.reduce((a, b) => a + b, 0) / tail.length;
+    const sd = Math.sqrt(tail.reduce((a, b) => a + (b - mean) ** 2, 0) / tail.length);
+    // Settle time: the last moment the signal is still outside +/-5% of its final value.
+    let settle = 0;
+    for (let i = 0; i < y.length; i++) if (Math.abs(y[i] - mean) > 0.05 * mean) settle = t[i];
+    return { mean, spread: sd / Math.max(1e-9, mean), settle };
+  };
+  for (const speed of [20, 35, 50, 65]) {
+    for (const steer of [0.3, 0.6, 0.9]) {
+      const r = hold(speed, steer);
+      assert.ok(r.mean > 0.05, `${speed} m/s / ${steer} must actually corner`);
+      assert.ok(r.spread < 0.06,
+        `held corner at ${speed} m/s, steer ${steer} is hunting: yaw wander is ` +
+        `${(r.spread * 100).toFixed(1)}% of mean ${r.mean.toFixed(3)} rad/s (cap 6%)`);
+      assert.ok(r.settle < 6800,
+        `held corner at ${speed} m/s, steer ${steer} never takes a set ` +
+        `(still moving after ${r.settle.toFixed(0)} ms)`);
     }
   }
 });
