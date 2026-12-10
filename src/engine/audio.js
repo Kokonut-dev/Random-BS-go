@@ -1,5 +1,11 @@
-// Procedural engine audio built from actual cylinder firing events, not a stack of
-// detuned oscillators.
+// Procedural engine audio: a naturally aspirated cross-plane V8, built from discrete
+// combustion events rather than a stack of detuned oscillators.
+//
+// There is no tonal "engine note" anywhere in this graph. Every sound the engine makes
+// is the sum of individual cylinder firings, scheduled at the exact crank-angle instant
+// they occur, plus the induction and exhaust systems they excite. That is why the
+// relationship between rpm and what you hear is exact rather than approximate: the pop
+// rate IS rpm/60*4, because that is what a 4-stroke V8 physically does.
 //
 // Why: the old mix ran five free-running oscillators at fixed harmonic multiples of
 // rpm. That produces a steady synth tone with no relationship to *when* each cylinder
@@ -15,14 +21,14 @@
 //   exhaust  - per-pop combustion pulses, split left/right bank, through a shared
 //              exhaust resonator (bandpass) + lowpass that opens with load
 //   intake   - filtered noise + a resonant peak that tracks throttle
-//   turbo    - spool whistle (rpm/load driven), only above threshold
 //   skid     - tyre slip noise, bandpass driven by rear slip angle
 //   wind     - highpass noise driven by speed
 //   limiter  - hard ignition cut stutter at the rev limit
 
 import {
-  firingConfig, popsPerSecond, fundamentalHz, exhaustHarmonics, limiterCut,
+  firingConfig, popsPerSecond, revPerSecond, fundamentalHz, exhaustHarmonics, limiterCut,
   cylinderCharacter, overrunAmount,
+  firingTable, inductionCharacter, pulseCharacter,
 } from './audio/firing.js';
 
 let AC = null, muted = false, eng = null, limiterActive = false, lastThud = 0;
@@ -102,11 +108,9 @@ function initAudio(carCfg = {}) {
   intakeSrc.connect(intakeBP); intakeBP.connect(intakeGain); intakeGain.connect(comp);
   intakeSrc.start();
 
-  // Turbo spool whistle.
-  const turboOsc = AC.createOscillator();
-  turboOsc.type = 'sine'; turboOsc.frequency.value = 4200;
-  const turboGain = AC.createGain(); turboGain.gain.value = 0;
-  turboOsc.connect(turboGain); turboGain.connect(comp); turboOsc.start();
+  // No turbo: this is a naturally aspirated engine. An NA V8 has no spool, no whistle
+  // and no compressor surge, and adding them is the single fastest way to make it sound
+  // like a different engine.
 
   // Tyre skid.
   const skidSrc = AC.createBufferSource();
@@ -128,7 +132,7 @@ function initAudio(carCfg = {}) {
 
   eng = {
     master, comp, exhaustRes, exhaustLP, exhaustGain, bank, voices,
-    intakeBP, intakeGain, turboOsc, turboGain, skidBP, skidGain, windHP, windGain,
+    intakeBP, intakeGain, skidBP, skidGain, windHP, windGain,
     cfg: {
       layout: carCfg.layout || 'crossplane',
       redline: carCfg.redline || 8400,
@@ -138,7 +142,10 @@ function initAudio(carCfg = {}) {
     // Pulse train state: the next pop is scheduled on the audio clock and the firing
     // order index cycles 1-8-7-2-6-5-4-3 continuously.
     nextPopTime: AC.currentTime,
-    popIndex: 0,
+    // Unwrapped crank angle (radians). The scheduler advances this by exactly the angle
+    // covered each frame, so pop timing is tied to the crank, not to frame count.
+    crankAngle: 0,
+    popCount: 0,
     overrun: 0,
     prevThrottle: 0,
     // Precompute per-cylinder character once; it only depends on cylinder number.
@@ -148,6 +155,8 @@ function initAudio(carCfg = {}) {
     // silently fell back to the defaults, so the configured firing order never applied.
     fc: firingConfig(carCfg.engine || {}),
   };
+  // Pre-built firing table, so the per-frame scheduler can index it directly.
+  eng.fc.table = firingTable(carCfg.engine || {});
   return AC;
 }
 
@@ -196,14 +205,16 @@ function firePop(at, bankIdx, gain, rpm, throttle, character, overrun = 0) {
   // Per-cylinder length skew: without it all eight pops are identical and the ear
   // locks onto the repetition, which is what makes a sample-free engine sound synthetic.
   const ch = character || { centre: 1, length: 1, level: 1 };
-  const dur = (0.055 + 0.045 * (1 - rpmN)) * ch.length;
+  // NA pulse shape for this rpm: a soft low chuff at idle, a hard short crack at the top.
+  const pc = pulseCharacter(rpm, eng.cfg.redline);
+  const dur = pc.duration * ch.length;
   gain *= ch.level;
 
-  // Combustion noise band rises with rpm: a lazy chuff at idle, a crack at redline.
-  // `centre` shifts it per cylinder so the firing order is audible in the timbre.
-  const bandHz = (140 + rpmN * 900 + throttle * 140) * ch.centre;
+  // Combustion noise band. `centre` shifts it per cylinder so the firing order is
+  // audible in the timbre and not only the rhythm, and throttle adds flow noise.
+  const bandHz = (pc.centre + throttle * 150) * ch.centre;
   voice.bp.frequency.setValueAtTime(bandHz, at);
-  voice.bp.Q.setValueAtTime(1.2 + rpmN * 0.9, at);
+  voice.bp.Q.setValueAtTime(1.1 + rpmN * 1.1, at);
   voice.srcGain.gain.setValueAtTime(0, at);
   voice.srcGain.gain.linearRampToValueAtTime(gain * (0.55 + 0.45 * throttle), at + 0.004);
   voice.srcGain.gain.exponentialRampToValueAtTime(0.0008, at + dur);
@@ -262,10 +273,15 @@ function updateAudio(dt, vf, vl, throttle, alphaR, rpm, redline, idle) {
   cfg.idle = idle || cfg.idle;
 
   // ---- ignition cut at the limiter
-  const limiterNow = rpm > redline - 120;
+  // The limiter only clamps ignition ABOVE the redline. At exactly the redline, and
+  // anywhere below it, every cylinder fires -- otherwise reaching MAX rpm silently threw
+  // away a fifth of the combustion events, so the engine got quieter exactly when it
+  // should be at its loudest.
+  const limiterNow = rpm > redline;
   const cut = limiterCut(rpm, redline, t);
   if (limiterNow && !limiterActive) limiterActive = true;
   if (!limiterNow && limiterActive) limiterActive = false;
+  eng.limiterCutting = limiterNow;
 
   // ---- schedule individual cylinder firing events
   //
@@ -274,30 +290,42 @@ function updateAudio(dt, vf, vl, throttle, alphaR, rpm, redline, idle) {
   // that lands inside the lookahead window, cycling the real firing order. Driving
   // the schedule off the audio clock (rather than accumulating per frame) keeps the
   // pop rate exactly equal to rpm/60*4 with no drift, dropped events or double fires.
-  if (cut > 0) {
+  // NOTE: gate on limiterNow, not on `cut`. `cut` is a 22 Hz square wave, so gating
+  // the whole frame on it silenced entire frames at the limiter and threw away most of
+  // the combustion events. The cut is applied per-event below instead.
+  if (!eng.limiterCutting) {
     const fc = eng.fc;
     const rate = popsPerSecond(rpm);
     if (rate > 0.5) {
-      const interval = 1 / rate;
-      const horizon = AC.currentTime + 0.03;   // 30 ms lookahead
-      let guard = 0;
-      // Resync if the cursor drifted out of the lookahead either way: far behind
-      // (tab switch, would flood) or far ahead (audio clock reset or suspend/resume,
-      // which would otherwise leave the engine silent until the clock caught up).
-      if (eng.nextPopTime < AC.currentTime - 0.25 || eng.nextPopTime > AC.currentTime + 0.25) {
-        eng.nextPopTime = AC.currentTime;
+      const eventGap = 1 / rate;
+      // Guarantee the cursor never lags real time by more than one event. Trying to
+      // "work off" a backlog by firing late is what made this schedule stutter: pops
+      // were queued for a time already in the past and then skipped by the guard.
+      if (eng.nextPopTime < AC.currentTime) {
+        const skipped = Math.floor((AC.currentTime - eng.nextPopTime) / eventGap) + 1;
+        eng.nextPopTime += skipped * eventGap;
+        eng.crankAngle += skipped * (Math.PI / 2);
       }
-      while (eng.nextPopTime < horizon && guard++ < 64) {
-        const i = eng.popIndex % fc.cylinders;
-        const cyl = fc.order[i];
-        const ch = eng.cylinderChar[cyl] || null;
-        // Overrun crackle: while the throttle is shut above ~30% rpm, a random share of
-        // the pops get the banger treatment. Randomness is correct here -- an overrun
-        // is irregular by nature; a repeating pattern sounds like a fault.
+      // Emit every event due before the next frame.
+      const horizon = AC.currentTime + Math.max(dt, 1 / 240) * 1.25;
+      let guard = 0;
+      while (eng.nextPopTime < horizon && guard++ < 1024) {
+        // 90 crank degrees = one combustion event, so the cylinder is the one that comes
+        // next in the firing order. Cycling the table here (rather than asking for a
+        // window) keeps the pop rate exactly rpm/60*4 with no drift.
+        const idx = Math.round(eng.crankAngle / (Math.PI / 2)) % fc.cylinders;
+        const ev = fc.table.events[(idx + fc.cylinders) % fc.cylinders];
+        const ch = eng.cylinderChar[ev.cylinder] || null;
         const bang = eng.overrun > 0 && Math.random() < eng.overrun * 0.75;
-        firePop(eng.nextPopTime, fc.banks[i], fc.gains[i], rpm, thr, ch, bang ? eng.overrun : 0);
-        eng.popIndex = (eng.popIndex + 1) % fc.cylinders;
-        eng.nextPopTime += interval;
+        // At the limiter, individual cylinders get their ignition cut; the rest still
+        // fire, which is what a hard-cut limiter actually sounds like.
+        const fired = !eng.limiterCutting || limiterCut(rpm, redline, eng.nextPopTime) > 0;
+        if (fired) {
+          firePop(eng.nextPopTime, ev.bank, fc.gains[ev.index], rpm, thr, ch, bang ? eng.overrun : 0);
+          eng.popCount++;
+        }
+        eng.crankAngle += Math.PI / 2;
+        eng.nextPopTime += eventGap;
       }
     } else {
       eng.nextPopTime = AC.currentTime;
@@ -322,7 +350,7 @@ function updateAudio(dt, vf, vl, throttle, alphaR, rpm, redline, idle) {
   eng.exhaustLP.frequency.setTargetAtTime(700 + rpmN * 3800 + thr * 1400, t, 0.04);
   // On the overrun the pipe is still hot but there is almost no flow, so the steady
   // component drops away and leaves room for the crackles.
-  const exhaustLevel = (0.30 + thr * 0.40) * (0.6 + energy * 0.9) * cut * (1 - eng.overrun * 0.45);
+  const exhaustLevel = (0.30 + thr * 0.40) * (0.6 + energy * 0.9) * (limiterNow ? 0.72 + cut * 0.28 : 1) * (1 - eng.overrun * 0.45);
   eng.exhaustGain.gain.setTargetAtTime(exhaustLevel, t, 0.03);
   eng.bank[0].g.gain.setTargetAtTime(1, t, 0.02);
   eng.bank[1].g.gain.setTargetAtTime(1, t, 0.02);
@@ -334,12 +362,16 @@ function updateAudio(dt, vf, vl, throttle, alphaR, rpm, redline, idle) {
   // ---- intake: resonant peak rises with rpm, level follows throttle
   eng.intakeBP.frequency.setTargetAtTime(700 + rpmN * 2600 + thr * 500, t, 0.05);
   eng.intakeBP.Q.setTargetAtTime(2.4 + thr * 2.2, t, 0.05);
-  eng.intakeGain.gain.setTargetAtTime((0.02 + thr * 0.10) * (0.4 + rpmN * 0.8) * (cut ? 1 : 0.2), t, 0.04);
 
-  // ---- turbo spool
-  const turboAmt = thr > 0.55 && rpmN > 0.42 ? (rpmN - 0.42) * (thr - 0.55) * 3.2 : 0;
-  eng.turboOsc.frequency.setTargetAtTime(3200 + rpmN * 4200, t, 0.05);
-  eng.turboGain.gain.setTargetAtTime(Math.min(0.055, turboAmt * 0.09), t, 0.08);
+  // ---- induction (the dominant NA voice)
+  //
+  // An NA V8 is intake-dominant: eight throttle bodies gulping, with a resonance that
+  // climbs with rpm. This is what a turbo car loses, and it is most of why an NA engine
+  // sounds immediate and hard.
+  const ind = inductionCharacter(rpm, thr, redline);
+  eng.intakeBP.frequency.setTargetAtTime(ind.centre, t, 0.05);
+  eng.intakeBP.Q.setTargetAtTime(ind.q, t, 0.05);
+  eng.intakeGain.gain.setTargetAtTime(ind.level * 0.16 * (cut ? 1 : 0.15), t, 0.04);
 
   // ---- tyres + wind
   const slip = Math.max(0, Math.abs(alphaR) - 0.16);
@@ -349,4 +381,8 @@ function updateAudio(dt, vf, vl, throttle, alphaR, rpm, redline, idle) {
   eng.windGain.gain.setTargetAtTime(Math.min(0.11, Math.abs(vf) * 0.0026), t, 0.1);
 }
 
-export { initAudio, setMuted, isMuted, resumeAudio, thud, shiftSound, updateAudio };
+// `engineState` is exported for tests: it is the live scheduler state, and the test
+// suite uses it to count actual combustion events emitted per second.
+function engineState() { return eng; }
+
+export { initAudio, setMuted, isMuted, resumeAudio, thud, shiftSound, updateAudio, engineState };

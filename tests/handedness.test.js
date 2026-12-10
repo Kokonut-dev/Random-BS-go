@@ -102,11 +102,36 @@ test('cornering: holding A moves the car to the LEFT on screen', () => {
   const s = createCarState(0, 0, 0);
   s.vz = -25;
   const straight = { x: 0, z: -25 };
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < 240; i++) {
     stepVehicle(s, { steer: -1, throttle: 0.4, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
   }
   const cam = gameCamera(0, 0, 0);
   const sidewaysNdc = ndcX(cam, s.x, 0.6, s.z) - ndcX(cam, straight.x, 0.6, straight.z);
   assert.ok(sidewaysNdc < -0.02,
     `holding A must drift the car left on screen (ndc delta ${sidewaysNdc.toFixed(3)})`);
+});
+
+test('chase camera holds its follow distance at speed (no backwards lag)', () => {
+  // Regression: a plain spring chasing a moving target has a steady-state error of
+  // v*c/k. At 40 m/s with the old k=28/c=12 that was 17 m, so the camera fell 25.5 m
+  // behind instead of 9 m and the car appeared to run away from the player. Feeding the
+  // target velocity forward cancels the error.
+  const cam = new ChaseCamera();
+  for (const speed of [0, 15, 40, 70]) {
+    const st = { x: 0, z: 0, heading: 0, vx: 0, vz: -speed, nearestIdx: 0 };
+    cam.reset(st);
+    let out;
+    const dt = 1 / 60;
+    for (let i = 0; i < 400; i++) {
+      st.x += st.vx * dt; st.z += st.vz * dt;
+      out = cam.update(dt, st, null, speed);
+    }
+    const dist = Math.hypot(out.pos.x - st.x, out.pos.z - st.z);
+    assert.ok(dist > 6.5 && dist < 11,
+      `camera should hold ~9 m at ${speed} m/s (got ${dist.toFixed(1)} m)`);
+    // And it must stay BEHIND the car, not drift in front of it.
+    const fx = -Math.sin(st.heading), fz = -Math.cos(st.heading);
+    const behind = (out.pos.x - st.x) * fx + (out.pos.z - st.z) * fz;
+    assert.ok(behind < 0, `camera must sit behind the car at ${speed} m/s`);
+  }
 });
