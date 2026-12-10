@@ -9,8 +9,9 @@ import {
   firingConfig, popsPerSecond, revPerSecond, fundamentalHz,
   popSchedule, exhaustHarmonics, limiterCut,
   cylinderCharacter, overrunAmount,
-  firingTable, eventsInWindow, eventTiming,
+  firingTable, eventsInWindow, eventTiming, pulseCharacter,
 } from '../src/engine/audio/firing.js';
+import * as voice from '../src/engine/audio/voice.js';
 
 const DEG = Math.PI / 180;
 
@@ -145,11 +146,15 @@ test('limiter cuts ignition hard instead of dipping smoothly', () => {
 // Two real bugs lived here: a 28-voice pool that drained at speed (so the engine went
 // SILENT above ~3,000 rpm) and a pop cursor that could only resync backwards.
 test('audio graph: fires one combustion pulse per cylinder event from idle to redline', async () => {
+  // Count COMBUSTION EVENTS, not scheduled ramps. The engine now plays a pre-rendered
+  // buffer per event through its own gain envelope (attack ramp, hold, release), and a
+  // brightness crossfade can add a second voice. Counting ramps therefore no longer maps
+  // one-to-one onto events; the authoritative event counter is popCount.
   const ramps = { n: 0 };
   const param = () => ({
     value: 0, setValueAtTime() {}, cancelScheduledValues() {}, setValueCurveAtTime() {},
-    linearRampToValueAtTime() { ramps.n++; },       // pop attack
-    exponentialRampToValueAtTime() {},              // pop decay
+    linearRampToValueAtTime() { ramps.n++; },       // envelope attack
+    exponentialRampToValueAtTime() {},              // envelope decay
     setTargetAtTime() {},                           // continuous layers (not counted)
   });
   const node = () => ({ connect() {}, disconnect() {} });
@@ -176,12 +181,13 @@ test('audio graph: fires one combustion pulse per cylinder event from idle to re
     const results = [];
     for (const rpm of [1050, 3000, 6000, 8400]) {
       ramps.n = 0;
+      const popsBefore = audio.engineState().popCount;
       for (let f = 0; f < 60; f++) {            // exactly one second, 60 fps
         clock.t += 1 / 60;
         globalThis.__fakeAC.currentTime = clock.t;
         audio.updateAudio(1 / 60, 40, 0.2, 0.9, 0.05, rpm, 8400, 1050);
       }
-      const pops = ramps.n / 2;                 // two ramps per pop (noise attack + body)
+      const pops = audio.engineState().popCount - popsBefore;
       const expected = rpm / 60 * 4;
       results.push({ rpm, pops, expected, pct: pops / expected });
     }
@@ -366,4 +372,187 @@ test('end-to-end: pop rate stays exact at the redline too', () => {
     'the pop loop must be gated on limiterCutting, not on the 22 Hz `cut` square wave');
   assert.ok(!/if \(cut > 0\) \{\s*const fc = eng\.fc/.test(src),
     'the pop loop must not be gated on `cut`');
+});
+
+// --- Audio quality: the "weird static noise" report --------------------------------
+//
+// The static had three independent causes, and all three are properties of the
+// RENDERED BUFFERS, so they can be tested without a browser:
+//
+//   1. white noise gated at the firing rate (547x/s at the redline) is static by
+//      definition -- ~75% of its energy sits above 6 kHz;
+//   2. each gate started at a random offset into the noise buffer, so every pulse began
+//      with a sample jump (a click) rather than at zero;
+//   3. looped noise layers did not wrap cleanly, so they clicked once per loop.
+//
+// These tests measure the buffers directly, which is the only way to catch an artefact
+// that no amount of filter-tuning downstream can remove.
+
+const SR = 48000;
+
+/** Crude band split via DFT, enough to prove where the energy is. */
+function bandFractions(x, offset = 0, n = 2048) {
+  const w = new Float64Array(n);
+  for (let i = 0; i < n; i++) w[i] = (x[offset + i] || 0) * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / n));
+  const bins = new Float64Array(n / 2);
+  for (let k = 1; k < n / 2; k++) {
+    let re = 0, im = 0;
+    for (let i = 0; i < n; i++) {
+      const a = -2 * Math.PI * k * i / n;
+      re += w[i] * Math.cos(a); im += w[i] * Math.sin(a);
+    }
+    bins[k] = re * re + im * im;
+  }
+  let tot = 0, hi = 0, low = 0;
+  for (let k = 1; k < n / 2; k++) {
+    const f = k * SR / n;
+    tot += bins[k];
+    if (f > 6000) hi += bins[k];
+    if (f < 1000) low += bins[k];
+  }
+  return { hi: hi / Math.max(1e-12, tot), low: low / Math.max(1e-12, tot) };
+}
+
+/** Spectral centroid (Hz) of a window: "how bright is this". */
+function spectralCentroid(x, offset = 0, n = 512) {
+  const w = new Float64Array(n);
+  for (let i = 0; i < n; i++) w[i] = (x[offset + i] || 0) * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / n));
+  let num = 0, den = 0;
+  for (let k = 1; k < n / 2; k++) {
+    let re = 0, im = 0;
+    for (let i = 0; i < n; i++) {
+      const a = -2 * Math.PI * k * i / n;
+      re += w[i] * Math.cos(a); im += w[i] * Math.sin(a);
+    }
+    const p = re * re + im * im;
+    num += (k * SR / n) * p;
+    den += p;
+  }
+  return den > 1e-12 ? num / den : 0;
+}
+
+test('combustion pulses start and end at exactly zero (no seam clicks)', () => {
+  // A buffer that starts at a non-zero sample produces a step discontinuity the instant
+  // it is played. Fired 547 times a second, that is a click track, which is what the
+  // "static" partly was.
+  for (const rpm of [900, 4000, 8200]) {
+    const pc = pulseCharacter(rpm, 8200);
+    const b = voice.combustionPulse({ sr: SR, f0: rpm / 60 * 4, duration: pc.duration, brightness: 0.8, seed: 5 });
+    assert.ok(Math.abs(b[0]) < 1e-6, `pulse at ${rpm} rpm must start at zero (got ${b[0]})`);
+    assert.ok(Math.abs(b[b.length - 1]) < 1e-6, `pulse at ${rpm} rpm must end at zero`);
+    // Zero DC: an offset would bias the whole mix and eat headroom.
+    const a = voice.analyse(b);
+    assert.ok(Math.abs(a.dc) < 0.02, `pulse must be DC-free (dc ${a.dc.toFixed(4)})`);
+  }
+});
+
+test('the exhaust is not white noise (the static complaint, measured)', () => {
+  // The old graph gated a looping WHITE NOISE buffer once per combustion event. White
+  // noise gated that fast is static: 75% of its energy above 6 kHz, which no downstream
+  // filter rescued. The rendered pulse must instead be dominated by low frequencies --
+  // that is what makes it read as an engine rather than a hiss.
+  const rpm = 8200, f0 = rpm / 60 * 4, gap = 1 / f0;
+  const pc = pulseCharacter(rpm, 8200);
+  const pulse = voice.combustionPulse({ sr: SR, f0, duration: pc.duration, brightness: 0.95, seed: 55 });
+  const train = new Float32Array(SR);
+  for (let t = 0; t < 1; t += gap) {
+    const start = Math.floor(t * SR);
+    for (let i = 0; i < pulse.length && start + i < SR; i++) train[start + i] += pulse[i] * 0.35;
+  }
+  // Thresholds are set from measurement, not taste. This pulse train puts 0.12% of its
+  // energy above 6 kHz; un-filtering the gas-flow chuff (i.e. going back toward raw white
+  // noise) takes that to 4.2%, and the old gated-white-noise graph was at 75%. 1.5%
+  // therefore fails a regression while leaving plenty of headroom for re-voicing.
+  const band = bandFractions(train, 8192);
+  assert.ok(band.hi < 0.015,
+    `a pulse train at the redline should have under 1.5% of its energy above 6 kHz (got ${(band.hi * 100).toFixed(2)}%)`);
+  assert.ok(band.low > 0.5,
+    `most of the energy should sit below 1 kHz (got ${(band.low * 100).toFixed(1)}%)`);
+});
+
+test('pops are a crack plus a ring, not a louder combustion pulse', () => {
+  // A pop is an unburnt charge igniting in a hot pipe. What makes it read as real is the
+  // shape: a fast pressure spike with real high-frequency content, followed by a low
+  // resonant boom as the pipe rings. A pulse that is merely louder sounds synthesised,
+  // which is exactly what was being reported.
+  const pop = voice.exhaustPop({ sr: SR, seed: 3, intensity: 0.85 });
+  const a = voice.analyse(pop);
+  assert.ok(Math.abs(pop[0]) < 1e-6 && Math.abs(pop[pop.length - 1]) < 1e-6,
+    'a pop must be silent at both edges');
+  assert.ok(pop.length > SR * 0.06,
+    `a pop must ring long enough to have a body (got ${(pop.length / SR * 1000).toFixed(0)} ms)`);
+
+  // SPECTRAL CENTROID is the metric that actually separates the two things a pop has to
+  // be: a bright crack that gives way to a dark ring. Two weaker formulations were tried
+  // first and both passed on a pop that had no crack at all --
+  //   * comparing high-frequency FRACTIONS in short windows: the windows were too short
+  //     to resolve a 130 Hz ring, so everything read as "mostly low frequency";
+  //   * counting energy in the first 3 ms: a pure boom is ALSO front-loaded, so removing
+  //     the crack made that number go UP (31% -> 47%).
+  // Centroid tells them apart cleanly: a real pop starts at ~1050 Hz and settles to
+  // ~190 Hz (5.4x), while a crackless boom is ~210 Hz throughout (1.2x).
+  const onsetCentroid = spectralCentroid(pop, 0, 512);
+  const tailCentroid = spectralCentroid(pop, pop.length - 513, 512);
+  assert.ok(onsetCentroid > 600,
+    `the crack must be bright at onset (centroid ${onsetCentroid.toFixed(0)} Hz)`);
+  assert.ok(onsetCentroid > tailCentroid * 2.5,
+    `the onset must be far brighter than the ring (${onsetCentroid.toFixed(0)} Hz vs ${tailCentroid.toFixed(0)} Hz)`);
+
+  // And it must NOT be only a click: a pop that loses its ring has no body.
+  assert.ok(tailCentroid > 60,
+    `the pop must settle into a low pipe ring, not silence (tail centroid ${tailCentroid.toFixed(0)} Hz)`);
+  assert.ok(a.rms > 0.05, 'a pop must have real energy, not be a near-silent tick');
+});
+
+test('pops are individually varied but deterministic (no two identical, no randomness)', () => {
+  // Identical repeating clicks are what make a synthesised pop obvious, but the game is
+  // replayed from recorded state, so the buffer must still be reproducible.
+  const a = voice.exhaustPop({ sr: SR, seed: 11, intensity: 0.7 });
+  const b = voice.exhaustPop({ sr: SR, seed: 11, intensity: 0.7 });
+  const c = voice.exhaustPop({ sr: SR, seed: 12, intensity: 0.7 });
+  assert.ok(a.length === b.length && a.every((v, i) => v === b[i]), 'same seed must be byte-identical');
+  const same = a.length === c.length && a.every((v, i) => v === c[i]);
+  assert.ok(!same, 'different seeds must produce different pops');
+  // And the module must never CALL Math.random: replay determinism depends on it.
+  // Match a call (optional `window.`/`globalThis.` prefix) but not the prose that
+  // mentions the name, which is what a bare /Math\.random/ picks up in the header.
+  const src = readFileSync(new URL('../src/engine/audio/voice.js', import.meta.url), 'utf8');
+  assert.ok(!/(?:^|[^.\w])(?:window\.|globalThis\.)?Math\.random\s*\(/m.test(src),
+    'voice synthesis must be seeded, not Math.random');
+});
+
+test('looped noise layers wrap seamlessly (no click once per loop)', () => {
+  // The intake, tyre and wind layers loop a rendered noise buffer. If the end does not
+  // meet the start, that is a click once per loop -- quiet, constant, and very hard to
+  // attribute once it is buried in the engine sound.
+  const loop = voice.sealLoop(voice.pinkNoise(SR, SR, 3, 5200), SR, 30);
+  assert.ok(Math.abs(loop[0]) < 1e-6 && Math.abs(loop[loop.length - 1]) < 1e-6,
+    `seam must be silent on both sides (first ${loop[0]}, last ${loop[loop.length - 1]})`);
+  // And the layer must be pink-ish, not white: white noise is the hiss we removed.
+  const b = bandFractions(loop, 4000);
+  assert.ok(b.hi < 0.20, `looped noise should not be dominated by top end (got ${(b.hi * 100).toFixed(1)}% above 6 kHz)`);
+});
+
+test('a busy mix cannot hard-clip at the destination', () => {
+  // Stacked pulses used to reach the output as hard steps. The soft-clip curve is a
+  // continuous saturating function bounded to +/-1, so even a full-scale input stays
+  // inside the destination's range.
+  const curve = voice.softClipCurve(1024, 1.35);
+  assert.ok(Math.abs(curve[0]) <= 1 && Math.abs(curve[curve.length - 1]) <= 1, 'curve is bounded');
+  for (let i = 1; i < curve.length; i++) {
+    assert.ok(curve[i] >= curve[i - 1] - 1e-6, 'curve must be monotonic (no folding)');
+    assert.ok(Math.abs(curve[i] - curve[i - 1]) < 0.02, 'curve must be smooth (no steps)');
+  }
+});
+
+test('pops stay locked to rpm: they replace combustion events, they do not add to them', () => {
+  // The user asked to keep the pops on the simulation. A pop may only ever occupy a
+  // combustion event the crank says is happening, so the event rate never exceeds
+  // rpm/60*4 -- no matter how much overrun is going on.
+  const src = readFileSync(new URL('../src/engine/audio.js', import.meta.url), 'utf8');
+  // The pop branch must be inside the per-event scheduling loop, alongside the normal
+  // pulse, not in a free-running timer of its own.
+  const loop = src.slice(src.indexOf('while (eng.nextPopTime < horizon'), src.indexOf('eng.nextPopTime += eventGap'));
+  assert.ok(loop.includes('firePop'), 'pops must be fired from the crank-driven event loop');
+  assert.ok(!/setInterval|setTimeout\(.*firePop/.test(src), 'pops must not run on an independent timer');
 });

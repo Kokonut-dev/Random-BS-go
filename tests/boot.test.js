@@ -29,7 +29,7 @@ function makeAudioContext() {
     createGain() { return { ...node(), gain: paramStub() }; }
     createOscillator() { return { ...node(), type: '', frequency: paramStub(), detune: paramStub(), start() {}, stop() {}, onended: null }; }
     createBiquadFilter() { return { ...node(), type: '', frequency: paramStub(), Q: paramStub(), gain: paramStub() }; }
-    createBuffer() { return { getChannelData: () => new Float32Array(256) }; }
+    createBuffer(ch = 1, len = 256) { const d = new Float32Array(len); return { length: len, sampleRate: 48000, duration: len / 48000, numberOfChannels: ch, getChannelData: () => d }; }
     createBufferSource() { return { ...node(), buffer: null, loop: false, start() {}, stop() {} }; }
     createWaveShaper() { return { ...node(), curve: null, oversample: '' }; }
     createStereoPanner() { return { ...node(), pan: paramStub() }; }
