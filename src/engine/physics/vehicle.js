@@ -124,10 +124,23 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   const lockRad = (carCfg.maxSteerAngleDeg ?? 22) * Math.PI / 180;
   // Speed-sensitive lock limiter: steering authority has to fall with speed or a
   // full-lock command at 250 km/h asks the front tyre for slip angles it cannot hold.
-  // This is a LIMIT on the angle, not a rescale of the input, so it stays transparent
-  // below ~90 km/h and only bites when the driver is asking for lock that does not work.
+  // This is a LIMIT on the angle, not a rescale of the input.
+  //
+  // The exponent is the part that matters. With a purely linear falloff there is an
+  // unsolvable conflict: a keyboard commands full lock and holds it, the car needs only a
+  // few degrees of lock to reach its grip limit, and a linear curve is either too weak to
+  // stop the front tyre over-slipping at 65 m/s or too harsh to let the car corner at all
+  // at 25 m/s. A super-linear curve is weak at low speed and steep at high speed, which is
+  // the shape a real car's speed-sensitive rack has, and it lets both cases pass at once.
+  //
+  // Why front over-slip causes HUNTING rather than plain understeer: past the tyre peak the
+  // incremental cornering stiffness is negative (measured -1736 N/rad at 12 deg against
+  // +6390 at the rear), so the yaw mode has almost no damping left and the car oscillates in
+  // a sustained limit cycle instead of taking a set. That is the defect this limiter exists
+  // to prevent -- see the limit-cycle test in tests/physics.test.js.
   const lockFalloff = carCfg.steerFalloff ?? 0.008;
-  const maxSteer = lockRad / (1 + Math.abs(vf) * lockFalloff);
+  const lockExp = carCfg.steerFalloffExp ?? 1;
+  const maxSteer = lockRad / (1 + Math.pow(Math.abs(vf), lockExp) * lockFalloff);
   const targetSteer = input.steer * maxSteer;
 
   // Wheel angle for THIS step (previous frame's value, updated at the end).
