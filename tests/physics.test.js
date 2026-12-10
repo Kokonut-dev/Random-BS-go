@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createCarState, torqueAt, pacejkaFy, ackermannAngles, stepVehicle } from '../src/engine/physics/vehicle.js';
+import { createCarState, torqueAt, pacejkaFy, ackermannAngles, stepVehicle, rightAxis } from '../src/engine/physics/vehicle.js';
 import { buildTrack } from '../src/track/spline.js';
 
 const carCfg = JSON.parse(readFileSync(new URL('../src/config/car.json', import.meta.url)));
@@ -34,11 +34,20 @@ test('pacejka: Fy(0)=0, symmetric, peaks then falls off', () => {
   assert.ok(pacejkaFy(0.02, load, 1, tyreCfg.pacejka) < peak, 'linear region below peak');
 });
 
-test('ackermann: inner > outer, straight => equal', () => {
-  const [l, r] = ackermannAngles(0.2, carCfg);
-  assert.ok(Math.max(l, r) > Math.min(l, r), 'inner wheel turns more');
-  const [l0, r0] = ackermannAngles(0, carCfg);
-  assert.equal(l0, r0);
+test('ackermann: inner > outer in magnitude, straight => equal, sign follows input', () => {
+  const right = ackermannAngles(0.2, carCfg);
+  assert.ok(Math.abs(right.inner) > Math.abs(right.outer), 'inner wheel turns more');
+  assert.equal(Math.sign(right.left), Math.sign(right.right), 'both wheels point the same way');
+  // Turning right => the right wheel is the inner one.
+  assert.ok(Math.abs(right.right) > Math.abs(right.left), 'right wheel is inner when steering right');
+
+  const left = ackermannAngles(-0.2, carCfg);
+  assert.ok(Math.abs(left.left) > Math.abs(left.right), 'left wheel is inner when steering left');
+  assert.ok(Math.sign(left.left) !== Math.sign(right.left), 'sign follows the input direction');
+
+  const straight = ackermannAngles(0, carCfg);
+  assert.equal(straight.left, 0);
+  assert.equal(straight.right, 0);
 });
 
 test('launch: car moves from standstill, 0-60 mph < 4.5 s', () => {
@@ -72,7 +81,8 @@ test('launch control: W+S holds at bite point, release gives impulse', () => {
 
 test('weight transfer: braking loads the front axle', () => {
   const s = startState();
-  s.vx = Math.sin(s.heading) * 20; s.vz = Math.cos(s.heading) * 20;
+  // Physics forward is (-sin h, -cos h).
+  s.vx = -Math.sin(s.heading) * 20; s.vz = -Math.cos(s.heading) * 20;
   const brake = { steer: 0, throttle: 0, brake: 1, handbrake: false };
   const tel = stepVehicle(s, brake, DT, track, carCfg, tyreCfg);
   const staticFront = carCfg.mass * carCfg.g * carCfg.frontWeightRatio;
@@ -111,7 +121,7 @@ test('straight-line stability: no steering input + full throttle must not yaw', 
 
 test('straight-line stability: a small yaw disturbance self-damps (no spin)', () => {
   const s = createCarState(0, 0, 0);
-  s.vz = 30;                       // 30 m/s forward, matching a fast straight
+  s.vz = -30;                      // 30 m/s forward (-Z), matching a fast straight
   s.yawRate = 0.15;                // kick the tail
   const input = { steer: 0, throttle: 0.3, brake: 0, handbrake: false };
   let maxAbs = 0;
@@ -123,21 +133,26 @@ test('straight-line stability: a small yaw disturbance self-damps (no spin)', ()
   assert.ok(Math.abs(s.yawRate) < 0.05, `yaw rate decayed (got ${s.yawRate.toFixed(3)})`);
 });
 
-test('steering direction: input.steer > 0 turns the car to its right (+yaw)', () => {
-  // Convention: heading h points forward (sin h, cos h); +x is the car's right.
-  // A right turn therefore increases heading and yaw rate. Keyboard D/Right = +1.
+test('steering direction: input.steer > 0 turns the car to the driver right', () => {
+  // The physics lateral frame is driver-right = (-cos h, sin h) and a right turn is a
+  // positive yaw rate; the screen projection agrees once the car mesh carries its
+  // 180-degree model offset (see tests/handedness.test.js).
+  // Physics forward is (-sin h, -cos h) and driver-right is rightAxis(0) = +X
+  // (verified through three.js: a camera behind a car heading -Z projects +X to the
+  // right half of the screen). Two seconds of held steer, because the first ~0.7 s is
+  // a turn-in transient where the yaw mode briefly overshoots before settling.
   const s = createCarState(0, 0, 0);
-  s.vz = 25;
-  const input = { steer: 1, throttle: 0.4, brake: 0, handbrake: false };
-  for (let i = 0; i < 60; i++) stepVehicle(s, input, DT, null, carCfg, tyreCfg);
-  assert.ok(s.yawRate > 0, `right turn => positive yaw rate (got ${s.yawRate.toFixed(3)})`);
-  assert.ok(s.heading > 0, `heading increased (got ${s.heading.toFixed(3)})`);
+  s.vz = -25;
+  for (let i = 0; i < 240; i++) stepVehicle(s, { steer: 1, throttle: 0.4, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+  const right = rightAxis(0);
+  const lateralRight = s.x * right.x + s.z * right.z;
+  assert.ok(lateralRight > 5, `steer +1 must move the car driver-right (got ${lateralRight.toFixed(2)}m)`);
 
   const t = createCarState(0, 0, 0);
-  t.vz = 25;
-  const left = { steer: -1, throttle: 0.4, brake: 0, handbrake: false };
-  for (let i = 0; i < 60; i++) stepVehicle(t, left, DT, null, carCfg, tyreCfg);
-  assert.ok(t.yawRate < 0, `left turn => negative yaw rate (got ${t.yawRate.toFixed(3)})`);
+  t.vz = -25;
+  for (let i = 0; i < 240; i++) stepVehicle(t, { steer: -1, throttle: 0.4, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+  const lateralLeft = t.x * right.x + t.z * right.z;
+  assert.ok(lateralLeft < -5, `steer -1 must move the car driver-left (got ${lateralLeft.toFixed(2)}m)`);
 });
 
 // --- Regression: compound mu was only applied to longitudinal traction, so
@@ -145,7 +160,7 @@ test('steering direction: input.steer > 0 turns the car to its right (+yaw)', ()
 test('cornering grip: compound mu reaches the lateral Pacejka path', () => {
   const cornerG = (tyre) => {
     const s = createCarState(0, 0, 0);
-    s.vz = 40;
+    s.vz = -40;
     let maxG = 0;
     for (let i = 0; i < 120 * 4; i++) {
       const tel = stepVehicle(s, { steer: 1, throttle: 0.2, brake: 0, handbrake: false }, DT, null, carCfg, tyre);
@@ -163,9 +178,98 @@ test('cornering grip: compound mu reaches the lateral Pacejka path', () => {
 
 test('telemetry: latAccel/longAccel are exported for the debug HUD', () => {
   const s = createCarState(0, 0, 0);
-  s.vz = 30;
+  s.vz = -30;
   const tel = stepVehicle(s, { steer: 0.6, throttle: 0.5, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
   assert.equal(typeof tel.latAccel, 'number');
   assert.equal(typeof tel.longAccel, 'number');
   assert.ok(Number.isFinite(tel.latAccel) && Number.isFinite(tel.longAccel));
+});
+
+test('the car can drive away after touching the barrier (no permanent pin)', () => {
+  // Regression: the wall response used to rebuild the position from the PRE-integration
+  // `nearest` sample every frame, so the car was rewritten to the same coordinate and
+  // lost all forward motion each step. It sat against the armco at ~0.1 m/s forever,
+  // full throttle or not. Also, the whole velocity vector was multiplied by 0.78 per
+  // frame, cancelling speed as fast as the engine could add it.
+  const trackCfg = JSON.parse(readFileSync(new URL('../src/config/track.json', import.meta.url), 'utf8'));
+  const track = buildTrack(trackCfg);
+  const s = createCarState(track.pts[40].x, track.pts[40].z,
+    Math.atan2(-track.tangents[40].x, -track.tangents[40].z));
+  s.nearestIdx = 40;
+  const n = track.normals[40];
+  s.x += n.x * 9; s.z += n.z * 9;   // planted against the barrier
+
+  for (let i = 0; i < 120 * 4; i++) {
+    stepVehicle(s, { steer: 0, throttle: 1, brake: 0, handbrake: false }, DT, track, carCfg, tyreCfg);
+  }
+  const speed = Math.hypot(s.vx, s.vz);
+  assert.ok(speed > 5, `car must accelerate away from the barrier (got ${speed.toFixed(1)} m/s)`);
+});
+
+test('the circuit has no undrivable kink', () => {
+  // The lap seam used to pinch to a 2 m radius because the closing control points were
+  // only 15.6 m apart between ~80 m gaps; Catmull-Rom overshot into a kink.
+  const trackCfg = JSON.parse(readFileSync(new URL('../src/config/track.json', import.meta.url), 'utf8'));
+  const track = buildTrack(trackCfg);
+  let maxCurv = 0;
+  for (let i = 0; i < track.samples; i++) maxCurv = Math.max(maxCurv, track.curv[i]);
+  const minRadius = 1 / maxCurv;
+  assert.ok(minRadius > 25,
+    `tightest corner must be a drivable radius, got ${minRadius.toFixed(0)}m`);
+});
+
+test('a held steering input reaches a steady corner instead of oscillating', () => {
+  // Regression: the lateral/yaw mode was so lightly damped that holding full lock rang
+  // at ~1.3 Hz for seconds, alternately pulling 0.2 g and 1.3 g. Every corner was a
+  // fight. The fix is a yaw-rate damper applied as a moment about the CG (see
+  // yawDamping in car.json), which is physically what dampers and tyre relaxation do.
+  const s = createCarState(0, 0, 0);
+  s.vz = -35;
+  const input = { steer: 1, throttle: 0.5, brake: 0, handbrake: false };
+  let minYaw = Infinity, maxYaw = -Infinity;
+  const steps = 120 * 12;
+  for (let i = 0; i < steps; i++) {
+    stepVehicle(s, input, DT, null, carCfg, tyreCfg);
+    if (i > steps * 0.75) { minYaw = Math.min(minYaw, s.yawRate); maxYaw = Math.max(maxYaw, s.yawRate); }
+  }
+  const wobble = maxYaw - minYaw;
+  assert.ok(wobble < 0.1, `held lock must settle, yaw wobble was ${wobble.toFixed(3)} rad/s`);
+  // And it must actually be turning, not just damped into a straight line.
+  assert.ok(Math.abs(s.yawRate) > 0.05, `car must still be cornering (yaw ${s.yawRate.toFixed(3)})`);
+});
+
+test('cornering reaches GT3 load rather than a fraction of the available grip', () => {
+  // The tyres offer ~1.42 mu, so the car should be able to corner near the limit, not
+  // wheeze round at 0.3-0.7 g. Hold speed with a simple governor so this measures the
+  // grip ceiling rather than however fast the throttle happened to drive the car.
+  // Full lock at ~20 m/s is the geometry-limited (hairpin) case.
+  const s = createCarState(0, 0, 0);
+  s.vz = -21;
+  let tel, best = 0;
+  for (let i = 0; i < 120 * 10; i++) {
+    const v = Math.hypot(s.vx, s.vz);
+    const throttle = Math.max(0, Math.min(1, 0.35 + (21 - v) * 0.4));
+    tel = stepVehicle(s, { steer: 1, throttle, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+    const vv = Math.hypot(s.vx, s.vz);
+    best = Math.max(best, (vv * Math.abs(tel.yawRate)) / 9.81);
+  }
+  assert.ok(best > 1.2, `full lock should reach near the grip limit (best ${best.toFixed(2)} g)`);
+});
+
+test('steering input is scaled to a real road-wheel angle, not used as radians', () => {
+  // ackermannAngles used to feed the normalised -1..1 input straight into the slip
+  // equation as radians, so full lock was 57 deg. A GT3 runs ~20-24 deg at the road
+  // wheel, and the tyre peaks near 8 deg of slip.
+  const full = ackermannAngles(1, carCfg);
+  const outerDeg = full.outer * 180 / Math.PI;
+  const innerDeg = full.inner * 180 / Math.PI;
+  assert.ok(outerDeg > 15 && outerDeg < 30, `outer full-lock angle should be GT3-like (got ${outerDeg.toFixed(1)} deg)`);
+  assert.ok(innerDeg > outerDeg, 'inner wheel turns tighter than the outer one (Ackermann)');
+  // Mid input must be roughly proportional, not a jump straight to full lock.
+  // (Ackermann is not exactly linear because the inner/outer split depends on the
+  // turn radius, so compare against proportionality with a tolerance.)
+  const half = ackermannAngles(0.5, carCfg);
+  const halfDeg = half.outer * 180 / Math.PI;
+  assert.ok(halfDeg > outerDeg * 0.35 && halfDeg < outerDeg * 0.65,
+    `half input should give roughly half the angle (got ${halfDeg.toFixed(1)} vs ${outerDeg.toFixed(1)} deg)`);
 });

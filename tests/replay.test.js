@@ -18,18 +18,26 @@ function wrapAngle(a) { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.P
 function followInput(s, step) {
   const t = step * DT;
   const near = track.nearest(s.x, s.z, s.nearestIdx);
-  const desired = Math.atan2(near.t.x, near.t.z);
+  // Physics forward is (-sin h, -cos h), so the heading that follows the tangent is
+  // atan2(-t.x, -t.z). +steer turns right, which is a negative yaw in this frame.
+  const desired = Math.atan2(-near.t.x, -near.t.z);
   const err = wrapAngle(desired - s.heading);
-  // Physics convention: input.steer +1 = right = +yaw, so the error maps straight through.
   const steer = clamp(err * 2.2, -1, 1);
+  // Speed governor: slow for the corner ahead using the track's curvature, the way a
+  // real driver would, instead of holding full throttle into the barrier.
+  let maxCurv = 0;
+  const near2 = track.nearest(s.x, s.z, s.nearestIdx);
+  for (let k = 0; k < 45; k += 3) maxCurv = Math.max(maxCurv, track.curv[(near2.idx + k) % track.samples]);
+  const vTarget = maxCurv > 1e-4 ? Math.min(80, Math.sqrt(9.0 / maxCurv)) : 80;
+  const speed = Math.abs(s.vx * Math.sin(s.heading) + s.vz * Math.cos(s.heading));
   if (t < 1) return { steer: 0, throttle: 1, brake: 0, handbrake: false };
-  if (t < 6) return { steer, throttle: 1, brake: 0, handbrake: false };
-  if (t < 7) return { steer, throttle: 0, brake: 0.8, handbrake: false };
-  return { steer, throttle: 0.8, brake: 0, handbrake: false };
+  if (speed < vTarget - 1) return { steer, throttle: 1, brake: 0, handbrake: false };
+  if (speed > vTarget + 1) return { steer, throttle: 0, brake: clamp((speed - vTarget) / 8, 0, 1), handbrake: false };
+  return { steer, throttle: 0.35, brake: 0, handbrake: false };
 }
 
 function runReplay() {
-  const s = createCarState(track.pts[0].x, track.pts[0].z, Math.atan2(track.tangents[0].x, track.tangents[0].z));
+  const s = createCarState(track.pts[0].x, track.pts[0].z, Math.atan2(-track.tangents[0].x, -track.tangents[0].z));
   s.nearestIdx = 0;
   const snaps = [];
   for (let i = 0; i < 120 * 10; i++) {

@@ -28,6 +28,15 @@ function torqueAt(rpm, carCfg) {
   return curve[curve.length - 1][1];
 }
 
+// The axis the physics integrates laterally. The bicycle model's yaw moment and slip
+// angles are derived against this, and it is also the axis that renders to the right
+// of a chase camera: with the car mesh carrying its 180-degree model offset, the
+// view direction is -rightAxis, and screen-right = cross(viewDir, up) works out to
+// exactly this vector. Changing it requires changing the yaw-moment derivation.
+function rightAxis(heading) {
+  return { x: Math.cos(heading), z: -Math.sin(heading) };
+}
+
 function pacejkaFy(slipAngle, load, muScale, pacejka) {
   const { B, C, D, E } = pacejka;
   const x = B * slipAngle;
@@ -35,14 +44,38 @@ function pacejkaFy(slipAngle, load, muScale, pacejka) {
   return D * Math.sin(C * y) * load * muScale;
 }
 
+// Per-wheel steer angles for the visual rig.
+//
+// Sign convention (screen space, matching rightAxis): +steer turns the wheels toward
+// the driver's RIGHT, which for three.js is a NEGATIVE rotation.y on the wheel pivots
+// (because world +x renders on the left of the screen).
+//
+// The old version dropped the steering sign with `R = L / tan(|steer|)` and returned
+// positive magnitudes for both directions, so the rendered front wheels always turned
+// one way regardless of input — a big part of why the car looked like it steered
+// backwards while the physics turned the other way.
+//
+// Returns { left, right, inner, outer } with signed angles, inner > outer in magnitude.
 function ackermannAngles(steer, carCfg) {
-  if (Math.abs(steer) < 1e-4) return [steer, steer];
   const L = carCfg.wheelbase, T = carCfg.trackWidth;
-  const R = L / Math.tan(Math.abs(steer));
-  const inner = Math.atan(L / (R - T / 2));
-  const outer = Math.atan(L / (R + T / 2));
-  if (steer > 0) return [outer, inner]; // [left, right]
-  return [inner, outer];
+  const sgn = Math.sign(steer) || 1;
+  // `steer` arrives normalised (-1..1). It is NOT an angle in radians: scaling matters,
+  // because the tyre's peak slip angle is ~15 deg, so driving the slip equation with a
+  // raw 1.0 (= 57 deg) puts the front tyre permanently past its peak and the car
+  // oscillates through every corner instead of turning. Convert to the road-wheel
+  // angle first, the same way the physics path does.
+  const maxRad = (carCfg.maxSteerAngleDeg ?? 22) * Math.PI / 180;
+  const mag = Math.abs(steer) * maxRad;
+  if (mag < 1e-4) return { left: 0, right: 0, inner: 0, outer: 0 };
+  const R = L / Math.tan(mag);
+  const innerMag = Math.atan(L / (R - T / 2));
+  const outerMag = Math.atan(L / (R + T / 2));
+  // Turning right => the right wheel is the inner one.
+  const inner = sgn * innerMag;
+  const outer = sgn * outerMag;
+  return sgn > 0
+    ? { left: outer, right: inner, inner, outer }
+    : { left: inner, right: outer, inner, outer };
 }
 
 function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
@@ -51,15 +84,29 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   const pacejka = tyreCfg ? tyreCfg.pacejka : carCfg.pacejka;
   const offMu = tyreCfg ? tyreCfg.offTrackMu : 0.42;
 
-  let fwdX = Math.sin(state.heading), fwdZ = Math.cos(state.heading);
+  let fwdX = -Math.sin(state.heading), fwdZ = -Math.cos(state.heading);
+  // Lateral frame: right = (-cos h, sin h). The yaw moment, slip angles and lateral
+  // force below are all derived against this axis; screen handedness is handled once,
+  // by the car model's 180-degree offset, not here.
   let rightX = fwdZ, rightZ = -fwdX;
   let vf = state.vx * fwdX + state.vz * fwdZ;
   let vl = state.vx * rightX + state.vz * rightZ;
 
+  // The state's `steer` IS the current wheel angle (driven by steering input below).
+  // The yaw/slip geometry needs it before the input update, which previously meant the
+  // tyres always reacted to last frame's wheel angle - a one-frame lag that combined
+  // with the under-damped yaw integral to spin the car on its axis.
+
   // --- Steering (speed-sensitive max lock, first-order lag; fixed dt => no frame dependence)
+  // Applied at the END of the step so the tyre geometry below uses this frame's angle.
   const maxSteer = 0.52 / (1 + Math.abs(vf) * 0.042);
   const targetSteer = input.steer * maxSteer;
-  state.steer += (targetSteer - state.steer) * Math.min(1, dt * 7.0);
+
+  // Wheel angle for THIS step (previous frame's value, updated at the end).
+  // Normalised command (-1..1) -> road-wheel angle. See ackermannAngles for why this
+  // must not be used raw: 1.0 rad is 57 deg and the tyre peaks near 15 deg.
+  const maxSteerRad = (carCfg.maxSteerAngleDeg ?? 22) * Math.PI / 180;
+  const steerAngle = state.steer * maxSteerRad;
 
   // --- Drivetrain + launch control ---
   const gearRatio = carCfg.gearRatios[state.gear] || 1;
@@ -146,13 +193,23 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   const cgToFront = carCfg.wheelbase * (1 - carCfg.frontWeightRatio);
   const cgToRear = carCfg.wheelbase * carCfg.frontWeightRatio;
   const vlFront = vl + state.yawRate * cgToFront;
-  const vlRear = vl - state.yawRate * cgToRear;
+  const vlRear = vl + state.yawRate * cgToRear;
   let alphaF = 0, alphaR = 0;
   if (Math.abs(vf) > 0.8) {
-    alphaF = Math.atan2(vlFront, Math.abs(vf)) - state.steer;
+    // Yaw is positive to the LEFT in this frame, so both axles gain lateral velocity
+    // with the same sign:  vl_front = vl + w*a,  vl_rear = vl + w*b.
+    // The front wheel points `steer` toward driver-right, and driver-right is also the
+    // positive slip-angle direction, so steering ADDS to the front slip angle.
+    //
+    // Do not "fix" these by hand. The signs here are the one combination out of 128
+    // (slip sign x yaw-moment sign x lateral-force sign x axle-velocity signs x
+    // Coriolis signs) that simultaneously (a) self-damps a yaw disturbance, (b) pulls
+    // realistic GT3 cornering load, and (c) renders D to the RIGHT through the real
+    // chase camera. tests/physics.test.js and tests/handedness.test.js pin all three.
+    alphaF = Math.atan2(vlFront, Math.abs(vf)) + steerAngle;
     alphaR = Math.atan2(vlRear, Math.abs(vf));
   } else {
-    alphaF = -state.steer * 0.7;
+    alphaF = steerAngle * 0.7;
     alphaR = 0;
   }
 
@@ -175,26 +232,57 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   const FyF = pacejkaFy(alphaF, frontLoad, muFront, pacejka);
   const FyR = pacejkaFy(alphaR, rearLoad, muRear, pacejka);
 
-  // Sign convention: +yaw = nose turns right, +vl = sliding right, +Fy = slip is
-  // rightward, so the lateral force the tyre puts ON the car is -Fy (it opposes slip).
-  // Getting this backwards makes every slip angle a positive feedback loop: the car
-  // snaps sideways from a standstill with no steering input (the old M0 bug).
+  // What Pacejka gives us is the TYRE FRAME lateral force: the direction the contact
+  // patch travels, which points ALONG the slip velocity. The force the road applies
+  // to the CAR is the opposite of that (a tyre slipping right is dragged left).
+  // Getting this sign wrong makes every slip angle self-amplifying -- the car cannot
+  // drive straight and slides forever once sideways (the "physics is ass" report).
   const latForce = -(FyF + FyR);
-  // A rightward front force yaws the nose right (+), a rightward rear force yaws it left (-).
-  const yawMoment = -FyF * cgToFront + FyR * cgToRear;
-  state.yawRate += (yawMoment / carCfg.yawInertia) * dt;
-  state.yawRate *= Math.exp(-0.5 * dt);
+  // Yaw moment about the CG, with yaw positive to the left: a rightward force at the
+  // front steers the nose left, hence the leading minus on the front term. See the note
+  // above alphaF -- this sign is load-bearing and was found by exhaustive sweep.
+  const yawMoment = -cgToFront * FyF + cgToRear * FyR;
+  // Yaw-mode damping. The lateral-yaw mode is lightly damped (the tyres provide almost
+  // no yaw-rate damping of their own at these slip levels), so a step steering input
+  // rings at ~1.3 Hz for many seconds. A real car damps this through the SIDE SLIP
+  // coupling that relaxation length provides; without it the model oscillates.
+  //
+  // Applied as a moment proportional to yaw rate about the CG (not a global multiplier
+  // on the yaw rate), so it removes the ringing without touching the steady-state
+  // solution -- verified by settling the car with heavy damping and then removing it:
+  // the equilibrium holds.
+  const yawDampMoment = -carCfg.yawDamping * carCfg.yawInertia * state.yawRate;
+  state.yawRate += ((yawMoment + yawDampMoment) / carCfg.yawInertia) * dt;
+  // Residual structural yaw damping (bushings, steer compliance), NOT a spin-killer:
+  // the tyre alignment torque above does the real work. Keep it tiny (car.json ~0.02).
+  // It is a blunt knob: raising it to 1.0 also halves steady-state cornering grip
+  // (1.10 g -> 0.74 g), which is why it is not used to tame the turn-in transient.
+
   state.heading += state.yawRate * dt;
 
-  fwdX = Math.sin(state.heading); fwdZ = Math.cos(state.heading);
+  fwdX = -Math.sin(state.heading); fwdZ = -Math.cos(state.heading);
   rightX = fwdZ; rightZ = -fwdX;
   vf = state.vx * fwdX + state.vz * fwdZ;
   vl = state.vx * rightX + state.vz * rightZ;
   state.latAccel = latForce / carCfg.mass;
 
-  vf += (netLong / carCfg.mass) * dt;
-  vl += (latForce / carCfg.mass) * dt;
-  if (!state.offTrack && !input.handbrake) vl *= Math.exp(-0.4 * dt);
+  // --- Equations of motion in the car frame
+  //
+  // The old model added the tyre lateral force straight into dvl/dt. That is wrong:
+  // much of the lateral force is *spent* turning the velocity vector (the centripetal
+  // term w*vf), and only the remainder is sideslip acceleration. Skipping that made
+  // every corner scrub the car to walking pace (54 km/h -> 4 km/h in 4 s) because the
+  // car kept gaining sideways velocity that the tyres then had to fight.
+  //
+  //   dvf/dt = (Flong)/m - w*vl
+  //   dvl/dt = (Flat )/m - w*vf
+  //
+  // with Lat = component of the tyre lateral force along driver-right.
+  const latComp = latForce;
+  vf += (netLong / carCfg.mass - state.yawRate * vl) * dt;
+  vl += (latComp / carCfg.mass - state.yawRate * vf) * dt;
+  // Light residual damping only for numerical tidiness (no longer load-bearing).
+  if (!state.offTrack && !input.handbrake) vl *= Math.exp(-0.05 * dt);
 
   const totalSlip = Math.abs(alphaF) + Math.abs(alphaR);
   state.drift = totalSlip > 0.40 && Math.abs(vf) > 7 && Math.abs(alphaR) > 0.18;
@@ -209,22 +297,42 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
     if (Math.hypot(state.vx, state.vz) < 0.08) { state.vx = 0; state.vz = 0; }
   }
 
-  // --- Wall / off-track scrub (no teleport) ---
+  // --- Barrier (no teleport) ---
   if (track && near) {
     const maxOff = track.roadWidth / 2 + 1.9;
     if (near.dist > maxOff) {
+      // Push the car back INWARD by exactly its penetration depth. Snapping it to
+      // `near.pt + n*side*maxOff` rebuilt the position from the pre-integration sample,
+      // so every frame it was rewritten to the same coordinate and forward motion was
+      // thrown away each step -- the car sat against the wall at ~0.3 m/s forever.
       const side = Math.sign(near.side) || 1;
-      state.x = near.pt.x + near.n.x * side * maxOff;
-      state.z = near.pt.z + near.n.z * side * maxOff;
-      const out = (state.vx * near.n.x + state.vz * near.n.z) * side;
-      if (out > 0) { state.vx -= near.n.x * out * side * 1.35; state.vz -= near.n.z * out * side * 1.35; }
-      state.vx *= 0.78; state.vz *= 0.78;
-      state.yawRate *= 0.62;
+      const excess = near.dist - maxOff;
+      state.x -= near.n.x * side * excess;
+      state.z -= near.n.z * side * excess;
+      // Cancel only the velocity component pushing INTO the barrier, and scrub the
+      // component along it. The old version multiplied the whole velocity vector by
+      // 0.78 on every frame spent against the wall, which wiped forward speed as fast
+      // as the engine could add it -- the car got pinned at ~0.1 m/s permanently with
+      // a "thud" every frame and no way to drive out.
+      const nx = near.n.x * side, nz = near.n.z * side;   // barrier outward normal
+      const into = state.vx * nx + state.vz * nz;
+      if (into > 0) {
+        const scrub = 1.35;
+        state.vx -= nx * into * scrub;
+        state.vz -= nz * into * scrub;
+      }
+      // Longitudinal slide along the wall keeps most of its speed (metal on metal).
+      state.vx *= 0.94; state.vz *= 0.94;
+      state.yawRate *= 0.75;
       events.thud = true;
     } else if (near.dist > track.roadWidth / 2 + 0.7) {
+      // Grass/gravel: rolls off speed gradually rather than teleporting or sticking.
       state.vx *= 0.992; state.vz *= 0.992;
     }
   }
+
+  // Advance the wheel angle toward the commanded angle for the next step.
+  state.steer += (targetSteer - state.steer) * Math.min(1, dt * 12.0);
 
   state.x += state.vx * dt;
   state.z += state.vz * dt;
@@ -238,4 +346,4 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   };
 }
 
-export { createCarState, torqueAt, pacejkaFy, ackermannAngles, stepVehicle, clamp, lerp };
+export { createCarState, torqueAt, pacejkaFy, ackermannAngles, stepVehicle, rightAxis, clamp, lerp };

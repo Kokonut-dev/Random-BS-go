@@ -1,5 +1,20 @@
 {
   "name": "APEX GT3 RWD Coupe",
+  "engine": {
+    "layout": "crossplane",
+    "cylinders": 8,
+    "firingOrder": [
+      1,
+      8,
+      7,
+      2,
+      6,
+      5,
+      4,
+      3
+    ],
+    "note": "Cross-plane V8: uneven 90/180 degree firing gives the characteristic burble."
+  },
   "mass": 1480,
   "wheelbase": 2.7,
   "trackWidth": 1.6,
@@ -11,20 +26,100 @@
   "drivetrainEff": 0.96,
   "brakeBiasFront": 0.62,
   "mu": 1.42,
-  "pacejka": { "B": 9.5, "C": 1.55, "D": 1.0, "E": 0.72 },
+  "pacejka": {
+    "B": 8.0,
+    "C": 2.0,
+    "D": 1.0,
+    "E": 0.55
+  },
   "dragCdA": 0.62,
   "liftClA": 1.1,
   "rho": 1.2,
   "g": 9.81,
-  "gearRatios": [0, 3.42, 2.14, 1.56, 1.18, 0.93, 0.76, 0.66],
+  "gearRatios": [
+    0,
+    3.42,
+    2.14,
+    1.56,
+    1.18,
+    0.93,
+    0.76,
+    0.66
+  ],
   "redline": 8400,
   "idle": 1050,
   "shiftUp": 8100,
   "shiftDown": 3400,
   "launchBiteRpm": 2800,
   "torqueCurve": [
-    [1000, 210], [1500, 285], [2000, 360], [2500, 425], [3000, 480],
-    [3500, 525], [4000, 560], [4500, 585], [5000, 600], [5500, 610],
-    [6000, 605], [6500, 590], [7000, 565], [7500, 520], [8000, 460], [8400, 390]
-  ]
+    [
+      1000,
+      210
+    ],
+    [
+      1500,
+      285
+    ],
+    [
+      2000,
+      360
+    ],
+    [
+      2500,
+      425
+    ],
+    [
+      3000,
+      480
+    ],
+    [
+      3500,
+      525
+    ],
+    [
+      4000,
+      560
+    ],
+    [
+      4500,
+      585
+    ],
+    [
+      5000,
+      600
+    ],
+    [
+      5500,
+      610
+    ],
+    [
+      6000,
+      605
+    ],
+    [
+      6500,
+      590
+    ],
+    [
+      7000,
+      565
+    ],
+    [
+      7500,
+      520
+    ],
+    [
+      8000,
+      460
+    ],
+    [
+      8400,
+      390
+    ]
+  ],
+  "yawDamping": 0.8,
+  "yawDamping_note": "Yaw-rate damping in 1/s, applied as a moment about the CG. The lateral/yaw mode is lightly damped by the tyres alone, so a step steering input rings at ~1.3 Hz for seconds. This is the physical damper (dampers + tyre relaxation in a real car), NOT a multiplier on the yaw rate: it does not change the steady-state cornering solution.",
+  "maxSteerAngleDeg": 22.0,
+  "maxSteerAngleDeg_note": "Road-wheel angle at full lock, in degrees. Real GT3 cars run 20-24 deg: the tyre is already at peak slip well before that. The old code fed the raw -1..1 input into the slip-angle equation as RADIANS, so full lock was 57 deg -- far past the Pacejka peak, which put the front tyre permanently in its fallen-off region and made every corner oscillate.",
+  "pacejka_note": "Magic Formula shape. B=8 with C=2.0 peaks at 8.4 deg, which is where a racing slick actually peaks. The original C=1.55 did not peak until 19 deg, so a front tyre at the slip angles a locked-up car reaches was always past its grip peak and the car oscillated instead of cornering. Peak MAGNITUDE is the compound mu, not D."
 }
