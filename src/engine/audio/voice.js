@@ -251,7 +251,12 @@ function combustionPulse({ sr = 48000, f0 = 70, duration = 0.030, brightness = 0
  */
 function exhaustPop({ sr = 48000, seed = 1, intensity = 0.7 } = {}) {
   const k = Math.min(1, Math.max(0, intensity));
-  const duration = 0.085 + 0.075 * k;
+  // A crack wants to be over quickly. The old pop ran 85-160 ms, which gave the low ring
+  // so much room that the event read as a dull boom with a tick on the front -- it was
+  // audible as a thud rather than a bang. Real overrun pops are short and violent: the
+  // pressure spike is a couple of milliseconds and the pipe's ring behind it lasts tens of
+  // milliseconds at most. Shorter tail, so more of what you hear is the crack.
+  const duration = 0.055 + 0.055 * k;
   const n = Math.max(8, Math.floor(sr * duration));
   const out = new Float32Array(n);
   const rnd = mulberry32(seed);
@@ -261,63 +266,87 @@ function exhaustPop({ sr = 48000, seed = 1, intensity = 0.7 } = {}) {
   const spikes = 2 + (rnd() < 0.55 ? 1 : 0);
   let tOffset = 0;
   for (let s = 0; s < spikes; s++) {
-    const ampScale = s === 0 ? 1 : 0.55 / s + rnd() * 0.12;
-    const spikeDur = (0.0012 + rnd() * 0.0014) * (1.7 - k * 0.7);
+    // Secondary spikes stay pronounced: a crackier pop is not one clean click but a ragged
+    // burst, and the follow-ups are what make it snap.
+    const ampScale = s === 0 ? 1 : 0.62 / s + rnd() * 0.18;
+    // Shorter spikes. The decay time constant is the biggest single lever on "crack vs
+    // thud": a spike that rings for 2-3 ms is a crack, one that rings for 6 ms is a thump.
+    const spikeDur = (0.00045 + rnd() * 0.00055) * (1.5 - k * 0.45);
     const startIdx = Math.floor(tOffset * sr);
-    const len = Math.min(n - startIdx, Math.floor(sr * spikeDur * 6));
+    const len = Math.min(n - startIdx, Math.floor(sr * spikeDur * 7));
     if (len <= 2) break;
 
-    // The crack itself: a very short, bright, lowpassed noise transient. Ramped in over
-    // ~0.15 ms so the attack is instant-sounding without being a single-sample step.
+    // The crack itself: a very short, bright noise transient. The lowpass now sits up in the
+    // top octave so it carries real energy at 6-12 kHz -- that band is most of what the ear
+    // reads as "crack". Before it was filtered to 3.8-8 kHz, which left only 5-9% of the
+    // pop's energy above 4 kHz: bright enough to measure, too dull to hear as a crack.
     const crack = new Float32Array(n);
     for (let i = 0; i < n; i++) crack[i] = rnd() * 2 - 1;
-    lowpass(crack, sr, 3800 + rnd() * 4200);
-    highpass(crack, sr, 300);
+    lowpass(crack, sr, 6500 + rnd() * 5500);
+    // Lower highpass so the crack keeps upper-mid body -- it is part of the same pressure
+    // wave, not a thin hiss sitting above the pipe.
+    highpass(crack, sr, 220);
     for (let i = 0; i < len; i++) {
-      const attack = Math.min(1, i / (sr * 0.00015));
+      // Near-instant attack. This was a 0.15 ms ramp, which smeared the leading edge and
+      // took the edge off the crack. 0.02 ms is still smooth (no single-sample step) but
+      // fast enough that the transient lands as a snap.
+      const attack = Math.min(1, i / (sr * 0.00002));
       const decay = Math.exp(-i / (spikeDur * sr));
-      out[startIdx + i] += crack[startIdx + i] * attack * decay * ampScale * 2.2;
+      out[startIdx + i] += crack[startIdx + i] * attack * decay * ampScale * 2.6;
     }
-    // A hard component riding on the crack: broadband pressure, not tonal.
-    const clickHz = 900 + rnd() * 1400;
+    // A hard tonal component riding on the crack, up in the 1.6-4 kHz region: this is the
+    // "crack" pitch proper, and it is what separates a gunshot-like pop from a click.
+    const clickHz = 1600 + rnd() * 2400;
     const wv = 2 * Math.PI * clickHz / sr;
     for (let i = 0; i < len; i++) {
-      const attack = Math.min(1, i / (sr * 0.00012));
-      out[startIdx + i] += 1.15 * ampScale * attack * Math.sin(wv * i) *
-        Math.exp(-i / (spikeDur * 0.8 * sr));
+      const attack = Math.min(1, i / (sr * 0.000015));
+      out[startIdx + i] += 1.25 * ampScale * attack * Math.sin(wv * i) *
+        Math.exp(-i / (spikeDur * 0.7 * sr));
     }
     // Advance to the next spike by a few milliseconds.
-    tOffset += spikeDur * (1.6 + rnd() * 3.0);
+    tOffset += (0.0006 + rnd() * 0.0014) * (1.4 - k * 0.5);
   }
 
-  // Pipe resonance: the boom left behind by the spike. Low, and it dies slowly enough to
-  // give the pop a body rather than leaving it as a tick.
-  //
-  // The levels here are deliberately modest. The ring is a sine, so it carries far more
-  // RMS per unit peak than the crack does; at 0.62/0.30 its energy was five times the
-  // crack's and the event read as a dull boom with a tick on the front. A real pop is the
-  // other way round: a violent crack that the pipe then rings behind.
-  const ringHz = 130 + rnd() * 130;
-  const ringTau = 0.030 + rnd() * 0.032;
+  // Pipe resonance: the boom left behind by the spike. Kept, but now a SHORT, higher ring
+  // rather than a long low boom. Two changes --
+  //   * frequency up (200-380 Hz rather than 130-260 Hz): a higher mode rings with more
+  //     edge and less weight;
+  //   * decay time down (18-48 ms rather than 30-62 ms), so it dies instead of droning.
+  // Levels are lower than the crack for the same reason as before: a sine carries far more
+  // RMS per unit peak than a transient, so equal amplitudes would bury the crack.
+  // Together with the shorter total duration, shrinking this ring is most of why the event
+  // now reads as a crack: it no longer has room to dominate the waveform.
+  const ringHz = 200 + rnd() * 180;
+  const ringTau = 0.018 + rnd() * 0.030;
   const wr = 2 * Math.PI * ringHz / sr;
   // A second, slightly detuned mode makes the ring beat instead of sing.
   const ring2Hz = ringHz * (1.55 + rnd() * 0.35);
   const wr2 = 2 * Math.PI * ring2Hz / sr;
   for (let i = 0; i < n; i++) {
-    const env = Math.exp(-i / (ringTau * sr)) * Math.min(1, i / (sr * 0.0004));
-    out[i] += 0.26 * Math.sin(wr * i) * env;
-    out[i] += 0.11 * Math.sin(wr2 * i + 1.1) * env;
+    const env = Math.exp(-i / (ringTau * sr)) * Math.min(1, i / (sr * 0.00025));
+    out[i] += 0.17 * Math.sin(wr * i) * env;
+    out[i] += 0.09 * Math.sin(wr2 * i + 1.1) * env;
   }
 
-  // Sub-audio "whump" the driver feels, not hears.
-  const subHz = 48 + rnd() * 30;
+  // Sub-audio "whump" the driver feels, not hears. Pulled back: it adds weight, but too
+  // much of it is what made the pop read as a thud.
+  const subHz = 55 + rnd() * 35;
   const ws = 2 * Math.PI * subHz / sr;
   for (let i = 0; i < n; i++) {
-    out[i] += 0.13 * Math.sin(ws * i) * Math.exp(-i / (0.040 * sr));
+    out[i] += 0.075 * Math.sin(ws * i) * Math.exp(-i / (0.025 * sr));
   }
 
-  highpass(out, sr, 32);
-  taperEnds(out, sr, 0.15, 3.0);
+  // Trim only the very bottom, so the pop sits in the exhaust note rather than under it.
+  // Anything higher starts eating the crack.
+  highpass(out, sr, 45);
+  // Attack is 0.02 ms, not the 0.15 ms default -- the leading edge IS the crack.
+  taperEnds(out, sr, 0.02, 2.5);
+  // Saturate the tip rather than a plain normalise: the crack now has a high peak-to-RMS
+  // ratio, and hard-normalising it made the body quiet to protect the peak. The same
+  // saturating shape the graph uses at the destination keeps the transient loud while the
+  // ring behind it stays audible.
+  const drive = 1.6;
+  for (let i = 0; i < n; i++) out[i] = Math.tanh(out[i] * drive);
   return normalize(out, 1);
 }
 

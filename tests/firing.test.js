@@ -696,3 +696,72 @@ test('noise: pop timing is clustered, not metronomic', () => {
   // And the realised rate must stay near the requested one rather than collapsing.
   assert.ok(times.length / 20 < 10, 'still bang-like when realised');
 });
+
+test('pops are a crack, not a thud: sharp leading edge and real top-octave energy', () => {
+  // "Make the pops crackier" is measurable even though "crackier" is a taste word. A crack
+  // differs from a thud in two ways that show up in the waveform:
+  //   * the leading edge is almost vertical -- a thud ramps up over milliseconds;
+  //   * it carries real energy in the top octave -- a thud is all low mids.
+  // Both are pinned here, INCLUDING the playback envelope, because an earlier version of
+  // this got it wrong: the rendered buffer had a 0.06 ms attack but the graph then faded
+  // every pop in over 2 ms, which smeared the very edge that makes a pop crack. Measuring
+  // the buffer alone would have passed while it still sounded like a thud.
+  const st = voice.exhaustPop({ sr: SR, seed: 3, intensity: 0.85 });
+
+  let peak = 0;
+  for (const v of st) peak = Math.max(peak, Math.abs(v));
+  assert.ok(peak > 0.9, 'the pop reaches full scale');
+
+  // Thresholds are set from measurement across eight seeds, not from taste. Measured:
+  //   old pop (the "thud"):  rise 0.47 ms, 12.4% >4 kHz, 7.0% >6 kHz, 149 ms
+  //   this pop:              rise 0.06 ms, 27.5% >4 kHz, 17.5% >6 kHz, 102 ms
+  // so every threshold below sits roughly midway and fails the old version on its own.
+  let riseIdx = st.length;
+  for (let i = 0; i < st.length; i++) {
+    if (Math.abs(st[i]) >= peak * 0.9) { riseIdx = i; break; }
+  }
+  const riseMs = riseIdx / SR * 1000;
+  assert.ok(riseMs < 0.2,
+    `the crack must land almost instantly (90% of peak after ${riseMs.toFixed(3)} ms; a thud takes ~0.5)`);
+
+  // 2. Top-octave energy at the transient, measured on the first 3 ms.
+  const head = Float32Array.from(st.subarray(0, Math.floor(0.003 * SR)));
+  const hp4 = Float32Array.from(head);
+  voice.highpass(hp4, SR, 4000);
+  const hp6 = Float32Array.from(head);
+  voice.highpass(hp6, SR, 6000);
+  const rmsOf = (x) => Math.sqrt(x.reduce((s, v) => s + v * v, 0) / x.length);
+  const hf4 = (rmsOf(hp4) ** 2) / Math.max(1e-12, rmsOf(head) ** 2);
+  const hf6 = (rmsOf(hp6) ** 2) / Math.max(1e-12, rmsOf(head) ** 2);
+  assert.ok(hf4 > 0.20,
+    `a pop must crack, not boom: only ${(hf4 * 100).toFixed(1)}% of the transient above 4 kHz`);
+  assert.ok(hf6 > 0.12,
+    `a crack needs top-octave energy: only ${(hf6 * 100).toFixed(1)}% above 6 kHz`);
+
+  // 3. It must still be SHORT. A long tail is what turns a crack back into a boom, and the
+  // old pop ran 85-160 ms for exactly that reason.
+  const durMs = st.length / SR * 1000;
+  assert.ok(durMs < 125, `the pop must be over quickly, got ${durMs.toFixed(0)} ms`);
+
+  // 4. And it must still have a body behind the crack, not just be a bare click.
+  const tail = st.subarray(Math.floor(0.012 * SR));
+  assert.ok(rmsOf(tail) > 0.01, 'the pipe still rings behind the crack');
+});
+
+test('pops: playback does not smear the attack it was given', () => {
+  // The graph fades every buffer in so playback cannot click. That default is `len * 0.15`
+  // capped at 2 ms, which on a short pop is the whole leading edge -- it was quietly
+  // undoing the sharp transient in the buffer. Pops must request their own, much faster
+  // attack instead of inheriting the gentle one meant for combustion pulses.
+  const src = readFileSync(new URL('../src/engine/audio.js', import.meta.url), 'utf8');
+  const fn = src.slice(src.indexOf('function firePop'), src.indexOf('function updateAudio'));
+  const attackCall = /const attack = ([\d.]+);/.exec(fn);
+  assert.ok(attackCall, 'firePop must set an explicit attack for the playback envelope');
+  const attackSec = Number(attackCall[1]);
+  assert.ok(attackSec <= 0.0002,
+    `a pop's playback attack must be near-instant, got ${(attackSec * 1000).toFixed(3)} ms`);
+  // NOTE: the call contains nested parens (`gain * (0.55 + 0.45 * intensity)`), so a
+  // `[^)]*` character class stops early and reports a false failure. Match the tail.
+  assert.ok(/playPulse\([\s\S]*?,\s*attack\)\s*;/.test(fn),
+    'firePop must pass that attack through to playPulse');
+});

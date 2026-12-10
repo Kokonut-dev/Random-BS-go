@@ -246,7 +246,7 @@ async function resumeAudio() { if (AC) { try { await AC.resume(); } catch { /* i
  * out over the length of the release ramp, and the attack is a short ramp from zero, so
  * the buffer's own shaped edges are preserved and nothing is truncated abruptly.
  */
-function playPulse(at, bankIdx, gain, buffer, rate, releaseSec) {
+function playPulse(at, bankIdx, gain, buffer, rate, releaseSec, attackSec) {
   const src = AC.createBufferSource();
   src.buffer = buffer;
   if (src.playbackRate) src.playbackRate.value = rate;
@@ -254,7 +254,15 @@ function playPulse(at, bankIdx, gain, buffer, rate, releaseSec) {
   const len = buffer.duration / Math.max(0.01, rate);
   // Every ramp time must be strictly increasing or WebAudio throws. A pulse retuned
   // upward can end up shorter than the fixed times below, so derive them from `len`.
-  const attack = Math.max(0.0005, Math.min(0.002, len * 0.15));
+  // The default envelope assumes the buffer already has a shaped edge and only needs a
+  // gentle ramp so playback does not click. That is right for combustion pulses, but it is
+  // wrong for a crack: `len * 0.15` on a 74 ms pop is a 2 ms fade-in, which smooths the
+  // leading edge of the transient away and is a large part of why pops read as thuds
+  // rather than snaps. Callers that are deliberately sharp pass their own, much shorter
+  // attack -- see firePop.
+  const attack = attackSec != null
+    ? Math.max(0.000005, Math.min(attackSec, len * 0.35))
+    : Math.max(0.0005, Math.min(0.002, len * 0.15));
   const release = Math.max(0.0008, Math.min(releaseSec, len * 0.35));
   const holdEnd = Math.max(at + attack * 1.5, at + len - release);
   const end = Math.max(holdEnd + 0.001, at + len);
@@ -338,7 +346,12 @@ function firePop(at, bankIdx, gain, rpm, intensity) {
   // that a burst sounded like three different events rather than the same pipe.
   const rate = 0.97 + ((eng.popSeq * 0.37) % 1) * 0.06;
   const release = 0.012;
-  playPulse(at, bankIdx, gain * (0.55 + 0.45 * intensity), buffer, rate, release);
+  // A hard, almost instant attack. This is the difference between a bang and a thud: the
+  // transient in the rendered buffer is already sharp, and a 2 ms playback fade would smear
+  // it back out again. 0.08 ms is fast enough to read as a snap while still being a ramp,
+  // so there is no single-sample step.
+  const attack = 0.00008;
+  playPulse(at, bankIdx, gain * (0.55 + 0.45 * intensity), buffer, rate, release, attack);
   eng.popCount++;
 }
 
