@@ -97,6 +97,85 @@ function taperEnds(buf, sr, attackMs = 0.35, releaseMs = 1.2) {
 }
 
 /**
+ * One combustion pulse with a FIXED spectral character.
+ *
+ * This is the important difference from the version below, and it is what stops the
+ * engine sounding pitched up.
+ *
+ * If a pulse is built from harmonics of the firing frequency (f0 = rpm/60*4), then the
+ * pulse's spectrum IS f0 and its multiples. Repeat that pulse every 1/f0 seconds and the
+ * waveform is periodic at f0, so the perceived pitch is f0 -- 60 Hz at idle, 547 Hz at
+ * the redline. Measured on the old pulse: spectral peak 47 Hz at idle rising to 539 Hz at
+ * 8200 rpm, i.e. the "pitch" tracked rpm almost exactly. Real engines do not do this: an
+ * exhaust pulse is a broadband pressure transient, and what changes with rpm is how
+ * often they arrive, not the pitch of each one.
+ *
+ * So the formants here are FIXED frequencies tied to the pipe, not to f0:
+ *   - a low body around 90 Hz (the fundamental of the exhaust note you feel);
+ *   - the pipe's main resonance around 300 Hz, which is what gives a V8 its voice;
+ *   - a formant near 900 Hz for the hard edge under load.
+ * At high rpm the pulses arrive faster, so those formants get sampled more often and the
+ * sound gains bite -- but it stays at the same pitch, which is how a real engine behaves.
+ *
+ * `edge` (0..1) adds high-frequency bite for load and rpm. It is deliberately a small
+ * multiplier on a formant amplitude, NOT a filter sweep: sweeping the cut-off up with rpm
+ * is what made the whole engine track rpm in pitch.
+ */
+function pulseFixed({ sr = 48000, duration = 0.030, edge = 0.2, seed = 1, f0 = 100 } = {}) {
+  const n = Math.max(8, Math.floor(sr * duration));
+  const out = new Float32Array(n);
+  const rnd = mulberry32(seed);
+  const e = Math.min(1, Math.max(0, edge));
+
+  // Fixed formants. Each is a small cluster of partials around a centre so it reads as a
+  // resonance rather than a sine; the cluster is what makes it sound like a pipe.
+  const formants = [
+    { hz: 90, amp: 0.95, decay: 0.75, spread: 0.06 },
+    { hz: 300, amp: 0.62 + 0.18 * e, decay: 0.55, spread: 0.10 },
+    { hz: 900, amp: 0.16 + 0.42 * e, decay: 0.34, spread: 0.16 },
+    { hz: 2100, amp: 0.05 + 0.26 * e * e, decay: 0.22, spread: 0.20 },
+  ];
+  for (const f of formants) {
+    // Three closely spaced partials per formant.
+    for (const det of [-f.spread, 0, f.spread]) {
+      const hz = f.hz * (1 + det);
+      if (hz > sr * 0.42) continue;
+      const w = 2 * Math.PI * hz / sr;
+      const phase = rnd() * Math.PI * 2;
+      const tau = duration * f.decay * (0.8 + rnd() * 0.4);
+      const amp = f.amp / (1 + Math.abs(det) / f.spread * 1.4);
+      for (let i = 0; i < n; i++) {
+        out[i] += amp * Math.sin(w * i + phase) * Math.exp(-i / (tau * sr));
+      }
+    }
+  }
+
+  // Gas-flow noise: the "chuff". Lowpassed and short, so it thickens the pulse without
+  // adding hiss. Its level falls as rpm rises (handled by the caller), which is the
+  // opposite of the old behaviour.
+  const chuff = new Float32Array(n);
+  for (let i = 0; i < n; i++) chuff[i] = rnd() * 2 - 1;
+  lowpass(chuff, sr, 1200 + 1800 * e);
+  for (let i = 0; i < n; i++) {
+    const t = i / n;
+    chuff[i] *= Math.pow(1 - t, 2.6) * Math.min(1, t * 16) * (0.34 - 0.12 * e);
+  }
+  for (let i = 0; i < n; i++) out[i] += chuff[i];
+
+  // A pressure step at the very front: an exhaust valve opening is a discontinuity, and
+  // without it the pulse has no attack and the engine sounds like a hum.
+  const stepN = Math.min(n, Math.floor(sr * 0.0016));
+  for (let i = 0; i < stepN; i++) {
+    out[i] += Math.exp(-i / (sr * 0.00040)) * 0.55;
+  }
+
+  highpass(out, sr, 28);
+  taperEnds(out, sr, 0.3, 1.2);
+  void f0;
+  return normalize(out, 1);
+}
+
+/**
  * One combustion pulse: the exhaust pressure wave from a single cylinder firing.
  *
  * `f0` is the firing frequency in Hz (rpm/60*4). The pulse is built from the pipe's
@@ -344,5 +423,5 @@ function zeroCrossRate(buf, sr) {
 
 export {
   mulberry32, lowpass, highpass, normalize, taperEnds,
-  combustionPulse, exhaustPop, pinkNoise, softClipCurve, sealLoop, analyse, zeroCrossRate,
+  combustionPulse, pulseFixed, exhaustPop, pinkNoise, softClipCurve, sealLoop, analyse, zeroCrossRate,
 };

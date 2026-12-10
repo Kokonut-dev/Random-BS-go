@@ -10,6 +10,7 @@ import {
   popSchedule, exhaustHarmonics, limiterCut,
   cylinderCharacter, overrunAmount,
   firingTable, eventsInWindow, eventTiming, pulseCharacter,
+  popRateHz, popDue,
 } from '../src/engine/audio/firing.js';
 import * as voice from '../src/engine/audio/voice.js';
 
@@ -555,4 +556,143 @@ test('pops stay locked to rpm: they replace combustion events, they do not add t
   const loop = src.slice(src.indexOf('while (eng.nextPopTime < horizon'), src.indexOf('eng.nextPopTime += eventGap'));
   assert.ok(loop.includes('firePop'), 'pops must be fired from the crank-driven event loop');
   assert.ok(!/setInterval|setTimeout\(.*firePop/.test(src), 'pops must not run on an independent timer');
+});
+
+// --- the exhaust note must not climb with rpm ------------------------------------------
+//
+// This is the user's report, in their words: "the sound is pitched up with the rpm". It has
+// two separate causes and both are pinned here, because fixing one without the other still
+// leaves the note tracking the revs:
+//
+//   1. The pulse itself was built from f0 harmonics, so its spectrum literally WAS the
+//      firing frequency. Every cycle repeated identically, so the perceived pitch was the
+//      event rate: 47 Hz at idle, 539 Hz at the redline.
+//   2. The exhaust resonators were re-tuned to f0*1.6 and f0*3.0 every frame. A band-pass
+//      sliding up the spectrum drags the timbre with it even when the pulse is stationary.
+
+/** Render one pulse and return the frequency of its strongest component. */
+function pulsePeakHz(rpm) {
+  const pc = pulseCharacter(rpm, 8200);
+  const k = Math.min(1, Math.max(0, (rpm - 900) / (8200 - 900)));
+  const buf = voice.pulseFixed({ sr: SR, duration: pc.duration, edge: 0.05 + k * 0.9, seed: 101 });
+  const N = Math.min(4096, buf.length);
+  let best = 0, hz = 0;
+  for (let f = 30; f <= 3000; f += 2) {
+    let re = 0, im = 0;
+    for (let i = 0; i < N; i++) {
+      const a = 2 * Math.PI * f * i / SR;
+      re += buf[i] * Math.cos(a); im -= buf[i] * Math.sin(a);
+    }
+    const m = re * re + im * im;
+    if (m > best) { best = m; hz = f; }
+  }
+  return hz;
+}
+
+test('pitch: the pulse spectrum stays put as rpm rises', () => {
+  const lo = pulsePeakHz(900);
+  const mid = pulsePeakHz(4000);
+  const hi = pulsePeakHz(8200);
+  for (const [rpm, hz] of [[900, lo], [4000, mid], [8200, hi]]) {
+    // The formants are fixed at 90/300/900/2100 Hz, so the peak must live in the lower
+    // part of that set and never chase the firing rate. At 8200 rpm f0 alone is 547 Hz.
+    assert.ok(hz < 400, `peak at ${rpm} rpm should sit on a pipe mode, got ${hz} Hz`);
+  }
+  const spread = Math.max(lo, mid, hi) / Math.min(lo, mid, hi);
+  assert.ok(spread < 1.8, `peak must be roughly stationary, got ${lo}/${mid}/${hi} Hz (spread ${spread.toFixed(2)}x)`);
+});
+
+test('pitch: playing a pulse train does not transpose the note with rpm', () => {
+  // The pulse alone is not the whole story -- the engine plays a train of them, and if the
+  // tail overhangs the next event the sum can still pick up a periodicity at the event
+  // rate. Measure the train, which is what the player actually hears.
+  const peakOfTrain = (rpm) => {
+    const gap = 1 / (rpm / 60 * 4);
+    const pc = pulseCharacter(rpm, 8200);
+    const k = Math.min(1, Math.max(0, (rpm - 900) / (8200 - 900)));
+    const pool = [0, 1, 2, 3].map(v => voice.pulseFixed({
+      sr: SR, duration: pc.duration, edge: 0.05 + k * 0.9, seed: 700 + v,
+    }));
+    const secs = 0.35;
+    const n = Math.floor(secs * SR);
+    const out = new Float32Array(n);
+    let t = 0, i = 0;
+    while (t < secs) {
+      const b = pool[i % pool.length];
+      const s0 = Math.round(t * SR);
+      for (let j = 0; j < b.length && s0 + j < n; j++) out[s0 + j] += b[j];
+      t += gap; i++;
+      if (i > 5000) break;
+    }
+    const lo = Math.floor(n * 0.25);           // skip the start transient
+    const N = Math.min(4096, n - lo);
+    let best = 0, hz = 0;
+    for (let f = 40; f <= 1200; f += 2) {
+      let re = 0, im = 0;
+      for (let idx = 0; idx < N; idx++) {
+        const a = 2 * Math.PI * f * idx / SR;
+        re += out[lo + idx] * Math.cos(a); im -= out[lo + idx] * Math.sin(a);
+      }
+      const m = re * re + im * im;
+      if (m > best) { best = m; hz = f; }
+    }
+    return hz;
+  };
+  const idle = peakOfTrain(900);
+  const high = peakOfTrain(8200);
+  // f0 runs from 60 Hz to 547 Hz over this range: a tracking engine would move an octave
+  // and a half. The note must not follow it there.
+  assert.ok(high < idle * 2.2,
+    `playing faster must not transpose the note: ${idle} Hz at idle vs ${high} Hz at redline`);
+});
+
+test('pitch: the exhaust resonators are fixed geometry, not retuned to the firing rate', () => {
+  // A pipe's modes come from its length, which does not change when the engine spins
+  // faster. Any f0 term in the filter frequency puts the sweep straight back into the
+  // timbre, however clean the pulse is.
+  const src = readFileSync(new URL('../src/engine/audio.js', import.meta.url), 'utf8');
+  const setFreq = src.match(/eng\.(exhaustRes2?|exhaustLP)\.frequency\.setTargetAtTime\(([^;]+);/g) || [];
+  assert.ok(setFreq.length >= 2, 'resonator frequencies must be set explicitly');
+  for (const line of setFreq) {
+    assert.ok(!/f0|fundamentalHz/.test(line),
+      `exhaust filter frequency must not track the firing rate: ${line.trim().slice(0, 90)}`);
+  }
+});
+
+test('noise: the pop rate is capped at a bang-like rate, not a buzz', () => {
+  // The old model gave EVERY combustion event a ~55% chance of becoming a pop. At 5500 rpm
+  // that is 200 pops per second -- far too fast to read as pops, so it was heard as a
+  // buzzing noise floor. That is where the remaining "white noise" came from. A real engine
+  // cracks a handful of times a second on the overrun.
+  for (const rpm of [900, 3000, 5000, 7000, 8200]) {
+    const full = popRateHz(rpm, 1, 8200);
+    assert.ok(full <= 10, `${rpm} rpm with maximum overrun should stay bang-like, got ${full.toFixed(1)}/s`);
+    assert.ok(full < popsPerSecond(rpm) * 0.1,
+      `${rpm} rpm: pops (${full.toFixed(1)}/s) must be rare next to firing events (${popsPerSecond(rpm)}/s)`);
+  }
+  // Revs have to be up before it will crack at all, and a closed throttle cracks more.
+  assert.equal(popRateHz(900, 1, 8200), 0, 'idle does not bang');
+  assert.ok(popRateHz(6000, 1, 8200) > popRateHz(2500, 1, 8200), 'more revs, more popping');
+  assert.ok(popRateHz(5500, 1, 8200) > popRateHz(5500, 0.15, 8200), 'a closed throttle cracks more');
+});
+
+test('noise: pop timing is clustered, not metronomic', () => {
+  // Evenly spaced bangs at 8/s read as a machine gun. Real overrun pops come in irregular
+  // clusters, so the gaps must actually vary.
+  let phase = 0, seq = 0;
+  const times = [];
+  const dt = 1 / 400;
+  for (let t = 0; t < 20; t += dt) {
+    const noise = ((seq * 2654435761) % 1000) / 1000;
+    const r = popDue(phase, 8.5, dt, 0.7, noise);
+    phase = r.phase;
+    if (r.due) { times.push(t); seq++; }
+  }
+  assert.ok(times.length > 40, `should actually pop, got ${times.length}`);
+  const gaps = times.slice(1).map((v, i) => v - times[i]);
+  const mean = gaps.reduce((a, b) => a + b, 0) / gaps.length;
+  const sd = Math.sqrt(gaps.reduce((a, b) => a + (b - mean) ** 2, 0) / gaps.length);
+  assert.ok(sd > mean * 0.25, `gaps must vary a lot (mean ${(mean * 1000).toFixed(0)} ms, sd ${(sd * 1000).toFixed(0)} ms)`);
+  // And the realised rate must stay near the requested one rather than collapsing.
+  assert.ok(times.length / 20 < 10, 'still bang-like when realised');
 });

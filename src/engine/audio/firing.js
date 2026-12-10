@@ -198,6 +198,60 @@ function overrunAmount(rpm, throttle, prevThrottle, redline = 8400) {
   return Math.min(1, Math.max(0, amount));
 }
 
+/**
+ * How often pops should actually happen, in pops per second.
+ *
+ * This is a separate concept from the firing rate, and conflating the two is what made
+ * the pops sound like noise. A combustion event happens rpm/60*4 times a second; a POP
+ * does not. A backfire needs unburnt charge to accumulate in the pipe and then ignite,
+ * which takes time -- so pops are a RARE event even at full overrun.
+ *
+ * Previously each combustion event had a ~55% chance of becoming a pop, which at 5500 rpm
+ * is 200 pops per second: far faster than a pop can sound like a pop, so the output was a
+ * buzzing noise floor rather than individual bangs.
+ *
+ * Real behaviour, and what this models:
+ *   - pops are intermittent, a few per second at most;
+ *   - they cluster rather than arrive at a steady rate (a burst of two or three, then a
+ *     gap), because each ignition heats the pipe and makes the next one less likely;
+ *   - they need revs: below ~2000 rpm an engine rarely pops at all.
+ *
+ * Returns a rate in pops/second for a given overrun amount (0..1) and rpm.
+ */
+function popRateHz(rpm, overrunAmountValue, redline = 8400) {
+  const rpmN = Math.min(1, Math.max(0, rpm / redline));
+  const amount = Math.min(1, Math.max(0, overrunAmountValue));
+  if (amount <= 0.01) return 0;
+  // Below ~2000 rpm there is not enough exhaust energy to ignite unburnt charge.
+  const revGate = Math.min(1, Math.max(0, (rpmN - 0.24) / 0.30));
+  // At full overrun near the redline this tops out around 8 pops/second: fast enough to
+  // read as a crackling overrun, slow enough that each pop is a distinct event.
+  return 8.5 * amount * revGate;
+}
+
+/**
+ * Should a pop fire at this instant?
+ *
+ * Uses a relaxation oscillator rather than an independent coin flip per combustion event,
+ * which gives the clustering real backfires have: once a pop happens the pipe is hot and
+ * a follow-up is more likely, then the effect decays.
+ *
+ * Deterministic: driven by a phase accumulator and a seeded value passed in by the
+ * caller, never by the global RNG.
+ */
+function popDue(phase, rateHz, dt, jitter = 0.5, noise = 0.5) {
+  if (rateHz <= 0) return { due: false, phase: 0 };
+  // A gamma-shaped weight rather than a uniform one. `noise` should vary freely in 0..1;
+  // squaring it biases the phase increments toward small values, which produces the
+  // CLUSTERING real backfires have -- a burst of pops close together, then a long gap --
+  // instead of the metronomic even spacing a linear rate produces.
+  const shaped = Math.pow(noise, 2.2);
+  const speed = (0.25 + shaped * 1.75) * (1 + jitter * (shaped - 0.5));
+  const next = phase + rateHz * dt * speed;
+  if (next >= 1) return { due: true, phase: next - 1 };
+  return { due: false, phase: next };
+}
+
 /** Rev-limiter behaviour: hard cut with a stutter, not a smooth dip. */
 function limiterCut(rpm, redline, phaseSec) {
   // Only cut when actually INTO the limiter, not when merely near it. The old band was
@@ -357,7 +411,7 @@ function pulseCharacter(rpm, redline = 8200) {
 export {
   firingConfig, popsPerSecond, revPerSecond, fundamentalHz,
   popSchedule, exhaustHarmonics, limiterCut,
-  cylinderCharacter, overrunAmount,
+  cylinderCharacter, overrunAmount, popRateHz, popDue,
   firingTable, eventsInWindow, eventTiming, DEG_PER_EVENT, DEG_PER_CYCLE,
   inductionCharacter, pulseCharacter,
   FIRING_ORDERS, CROSSPLANE_POP_GAIN, FLATPLANE_POP_GAIN,

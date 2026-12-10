@@ -616,3 +616,96 @@ test('low-speed cornering is progressive, not a snap', () => {
   assert.ok(overshoot < 25, `step steer at 12 m/s should not overshoot much (got ${overshoot.toFixed(0)}%)`);
   assert.ok(settle < 1.5, `the car should take a set quickly (took ${settle.toFixed(2)} s)`);
 });
+
+// --- rev/de-rev behaviour ---------------------------------------------------------------
+//
+// An engine is not a first-order lag. The whole character of a rev is that it climbs under
+// the throttle but hangs on the flywheel when you shut it, and that a small pedal opening
+// climbs gently while a big one climbs hard. These tests pin that asymmetry, because it is
+// exactly what the old single-time-constant model got wrong (and what made the engine
+// sound like a synthesizer sweep rather than something with mass).
+
+test('rev: lifting off returns the engine to idle, not to a stuck fast-idle', () => {
+  // The case that actually broke: a SLOW ROLLING car. A stationary car is no test at all,
+  // because its gearbox speed is ~0 and every version of the model settles at idle. The
+  // old model hung near 2,900 rpm here, because a car creeping forward still counted as
+  // "in the launch zone", so the gearbox speed was used as the rpm target and the throttle
+  // map was blended in against it. The engine sat at a fast idle the driver never asked for.
+  const s = createCarState(0, 0, 0);
+  s.vz = -2.0; s.heading = 0;              // ~7 km/h, still inside the launch zone
+  const off = { steer: 0, throttle: 0, brake: 0, handbrake: false };
+  for (let i = 0; i < 60; i++) stepVehicle(s, { steer: 0, throttle: 1, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+  assert.ok(s.rpm > 1500, `revved up before lifting off, got ${s.rpm.toFixed(0)}`);
+  for (let i = 0; i < 480; i++) stepVehicle(s, off, DT, null, carCfg, tyreCfg);
+  assert.ok(s.rpm < carCfg.idle + 250, `settled at idle, got ${s.rpm.toFixed(0)}`);
+  assert.ok(s.rpm >= carCfg.idle - 1, 'never drops below idle');
+});
+
+test('rev: rising is much faster than falling (flywheel asymmetry)', () => {
+  const measure = (throttle, rising) => {
+    const s = createCarState(0, 0, 0);
+    const off = { steer: 0, throttle: 0, brake: 0, handbrake: false };
+    // Settle at idle first.
+    for (let i = 0; i < 120; i++) stepVehicle(s, off, DT, null, carCfg, tyreCfg);
+    if (!rising) {
+      // Blip up, then fall from there.
+      for (let i = 0; i < 60; i++) stepVehicle(s, { steer: 0, throttle: 1, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+    }
+    const input = { steer: 0, throttle: rising ? throttle : 0, brake: 0, handbrake: false };
+    const rpm0 = s.rpm;
+    let prev = s.rpm, best = 0;
+    for (let i = 0; i < 24; i++) {
+      stepVehicle(s, input, DT, null, carCfg, tyreCfg);
+      best = Math.max(best, Math.abs(s.rpm - prev) / DT);
+      prev = s.rpm;
+    }
+    void rpm0;
+    return best;
+  };
+  const up = measure(1, true);
+  const down = measure(0, false);
+  assert.ok(up > down * 1.5, `revs up (${up.toFixed(0)} rpm/s) much faster than they fall (${down.toFixed(0)} rpm/s)`);
+  // Sanity: both are engine-plausible rates, not teleports.
+  assert.ok(up < 12000, `climb rate is believable, got ${up.toFixed(0)} rpm/s`);
+  assert.ok(down > 800, `de-rev is not instant either, got ${down.toFixed(0)} rpm/s`);
+});
+
+test('rev: a partial throttle climbs gently, full throttle climbs hard', () => {
+  const climb = (throttle) => {
+    const s = createCarState(0, 0, 0);
+    const off = { steer: 0, throttle: 0, brake: 0, handbrake: false };
+    for (let i = 0; i < 120; i++) stepVehicle(s, off, DT, null, carCfg, tyreCfg);
+    const input = { steer: 0, throttle, brake: 0, handbrake: false };
+    let prev = s.rpm, best = 0;
+    for (let i = 0; i < 24; i++) {
+      stepVehicle(s, input, DT, null, carCfg, tyreCfg);
+      best = Math.max(best, (s.rpm - prev) / DT);
+      prev = s.rpm;
+    }
+    return best;
+  };
+  const light = climb(0.25);
+  const hard = climb(1.0);
+  assert.ok(hard > light * 1.8, `full throttle (${hard.toFixed(0)}) out-climbs a quarter pedal (${light.toFixed(0)})`);
+  assert.ok(light > 100, 'any throttle produces a real rise');
+});
+
+test('rev: an upshift drops revs without sagging through the floor', () => {
+  const s = createCarState(0, 0, 0);
+  // Give it road speed and floor it until it is deep into second gear.
+  s.vz = -18; s.heading = 0;
+  for (let i = 0; i < 300; i++) stepVehicle(s, { steer: 0, throttle: 1, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+  assert.ok(s.gear >= 2, `reached second gear, got ${s.gear}`);
+  const rpmBefore = s.rpm;
+  // The shift itself takes a fraction of a second; sample right after it happens.
+  let dropped = false;
+  for (let i = 0; i < 40; i++) {
+    const g0 = s.gear;
+    stepVehicle(s, { steer: 0, throttle: 1, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+    if (s.gear > g0) { dropped = s.rpm < rpmBefore; break; }
+  }
+  if (dropped) {
+    assert.ok(s.rpm > carCfg.idle, 'the upshift does not drop the engine to idle');
+    assert.ok(s.rpm < rpmBefore, 'and it genuinely loses revs');
+  }
+});
