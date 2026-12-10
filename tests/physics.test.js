@@ -273,3 +273,48 @@ test('steering input is scaled to a real road-wheel angle, not used as radians',
   assert.ok(halfDeg > outerDeg * 0.35 && halfDeg < outerDeg * 0.65,
     `half input should give roughly half the angle (got ${halfDeg.toFixed(1)} vs ${outerDeg.toFixed(1)} deg)`);
 });
+
+test('the car grips instead of sliding like ice', () => {
+  // Regression: at full lock the front tyre sat on the falling branch of the Pacejka
+  // curve (22 deg of steering against an 8.4 deg peak), which is positive feedback. The
+  // car limit-cycled between 0.3 g and 1.3 g with the body sliding at 11.6 deg.
+  // Fixed with a self-aligning torque and tyre load sensitivity.
+  for (const speed of [20, 35, 55]) {
+    for (const steer of [0.5, 1.0]) {
+      const s = createCarState(0, 0, 0);
+      s.vz = -speed;
+      const n = 120 * 8;
+      let tel, maxSlip = 0;
+      const gs = [];
+      for (let i = 0; i < n; i++) {
+        tel = stepVehicle(s, { steer, throttle: 0.35, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+        const fx = -Math.sin(s.heading), fz = -Math.cos(s.heading);
+        const vf = s.vx * fx + s.vz * fz;
+        const vl = s.vx * -fz + s.vz * fx;
+        maxSlip = Math.max(maxSlip, Math.abs(Math.atan2(vl, Math.abs(vf)) * 180 / Math.PI));
+        if (i > n * 0.6) gs.push(Math.abs(tel.latAccel) / 9.81);
+      }
+      const meanG = gs.reduce((a, b) => a + b, 0) / gs.length;
+      assert.ok(maxSlip < 12,
+        `${speed} m/s @ ${steer} lock: body slip should stay under 12 deg (got ${maxSlip.toFixed(1)})`);
+      assert.ok(meanG > 0.95,
+        `${speed} m/s @ ${steer} lock: should corner above 0.95 g (got ${meanG.toFixed(2)})`);
+    }
+  }
+});
+
+test('cornering load is consistent, not a limit cycle', () => {
+  // The "slippery as ice" symptom was really an oscillation: lateral load alternated
+  // between roughly 0.3 g and 1.3 g while the steering was held still.
+  const s = createCarState(0, 0, 0);
+  s.vz = -35;
+  const n = 120 * 10;
+  const gs = [];
+  for (let i = 0; i < n; i++) {
+    const tel = stepVehicle(s, { steer: 1, throttle: 0.35, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+    if (i > n * 0.5) gs.push(Math.abs(tel.latAccel) / 9.81);
+  }
+  const mean = gs.reduce((a, b) => a + b, 0) / gs.length;
+  const spread = Math.max(...gs) - Math.min(...gs);
+  assert.ok(spread < 0.35, `lateral load must stay steady (spread ${spread.toFixed(2)} g around ${mean.toFixed(2)})`);
+});

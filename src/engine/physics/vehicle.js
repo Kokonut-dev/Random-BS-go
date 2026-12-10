@@ -225,8 +225,18 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   // Soft/Medium/Hard all cornered at the same ~1.0 g while only longitudinal
   // traction changed. mu is the compound's peak-friction scale.
   const compoundMu = state.offTrack ? offMu : mu;
-  let muFront = compoundMu * 0.98;
-  let muRear = compoundMu;
+  // Tyre load sensitivity. A tyre's coefficient of friction FALLS as the vertical load
+  // rises, so the pair of tyres on the loaded axle have less total grip than the pair on
+  // the unloaded one. Ignoring this makes load transfer grip-neutral and the car either
+  // understeers everywhere or snaps. `loadSensitivity` is the fractional mu loss per
+  // unit of load relative to the static axle load.
+  const loadSens = carCfg.loadSensitivity ?? 0.10;
+  const staticF = carCfg.mass * carCfg.g * carCfg.frontWeightRatio;
+  const staticR = carCfg.mass * carCfg.g * (1 - carCfg.frontWeightRatio);
+  const sensF = Math.max(0.6, 1 - loadSens * ((frontLoad - staticF) / staticF));
+  const sensR = Math.max(0.6, 1 - loadSens * ((rearLoad - staticR) / staticR));
+  let muFront = compoundMu * 0.98 * sensF;
+  let muRear = compoundMu * sensR;
   if (input.handbrake) { muRear *= 0.28; if (vf > 5) alphaR += 0.18; }
 
   const FyF = pacejkaFy(alphaF, frontLoad, muFront, pacejka);
@@ -241,7 +251,26 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   // Yaw moment about the CG, with yaw positive to the left: a rightward force at the
   // front steers the nose left, hence the leading minus on the front term. See the note
   // above alphaF -- this sign is load-bearing and was found by exhaustive sweep.
-  const yawMoment = -cgToFront * FyF + cgToRear * FyR;
+  let yawMoment = -cgToFront * FyF + cgToRear * FyR;
+
+  // --- self-aligning torque (the thing that makes a tyre a tyre) ---
+  //
+  // The force peak in the Pacejka curve is only half the story. Past the peak, the
+  // pneumatic trail collapses, and the tyre generates a strong ALIGNING torque that
+  // twists it back toward the direction of travel. That torque is what makes a sliding
+  // front tyre settle into a stable slip angle instead of running away.
+  //
+  // Without it, the region past the force peak is pure positive feedback: more slip ->
+  // less force -> the car slides more -> more slip. The car sat on that branch at full
+  // lock (22 deg of steering against an 8.4 deg peak) and limit-cycled between 0.3 g and
+  // 1.1 g while the body slid at 11 deg. That is the "slippery as ice" report.
+  //
+  // Modelled as Mz = -k * alpha * Fy (proportional to the force the tyre is making), so
+  // it is negligible near zero slip and grows exactly where the instability appears.
+  const alignK = carCfg.selfAligningTorque ?? 0.42;
+  // Sign verified by sweeping both directions through the real step function: the other
+  // sign drives the car to 85 deg of slip and 40 g (divergent), this one holds 7-9 deg.
+  yawMoment += alignK * (alphaF * FyF + alphaR * FyR);
   // Yaw-mode damping. The lateral-yaw mode is lightly damped (the tyres provide almost
   // no yaw-rate damping of their own at these slip levels), so a step steering input
   // rings at ~1.3 Hz for many seconds. A real car damps this through the SIDE SLIP

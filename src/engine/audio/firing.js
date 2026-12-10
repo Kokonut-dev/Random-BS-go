@@ -200,14 +200,165 @@ function overrunAmount(rpm, throttle, prevThrottle, redline = 8400) {
 
 /** Rev-limiter behaviour: hard cut with a stutter, not a smooth dip. */
 function limiterCut(rpm, redline, phaseSec) {
-  if (rpm < redline - 150) return 1;
-  // 22 Hz stutter, matching a typical hard-cut ignition limiter.
+  // Only cut when actually INTO the limiter, not when merely near it. The old band was
+  // 150 rpm wide, so the engine was stuttering while still below redline -- which both
+  // sounded like a fault and threw away roughly half the combustion events the moment
+  // you reached the top of the rev range.
+  if (rpm < redline) return 1;
+  // 22 Hz stutter, matching a typical hard-cut ignition limiter: the ignition drops for
+  // part of each cycle so the engine hovers at the limit instead of over-revving.
   return Math.sin(phaseSec * 2 * Math.PI * 22) > -0.2 ? 0 : 1;
+}
+
+
+/**
+ * ============================================================================
+ *  NA V8 FIRING MODEL
+ * ============================================================================
+ *
+ * A naturally aspirated cross-plane V8 is not a tone, it is a train of individual
+ * combustion events. Each one is modelled here as a discrete, timed event rather than
+ * as an oscillator: the engine's sound IS the sequence of pops and bangs, and the
+ * rhythm falls out of the crank geometry.
+ *
+ * Geometry, which is what makes the timing exact:
+ *
+ *   - 4-stroke cycle = 720 crank degrees = 2 revolutions.
+ *   - 8 cylinders fire once each per cycle => 8 events per 720 deg
+ *     => one combustion event every 90 crank degrees, at every rpm.
+ *   - Therefore events per second = (rpm / 60) * 4. At 900 rpm that is 60 pops/s;
+ *     at 8200 rpm it is 547 pops/s. That relationship is the whole model.
+ *
+ * What makes a cross-plane V8 lope rather than buzz is that the 90-degree spacing is
+ * shared between the two BANKS unevenly: with order 1-8-7-2-6-5-4-3 the odd/even split
+ * gives one bank a 90-180-90-180 pattern and the other its complement. Each exhaust
+ * pipe therefore hears an uneven rhythm while the crank itself is perfectly even. That
+ * asymmetry is the burble, and it cannot be produced by evenly-spaced pulses.
+ */
+
+// Crank degrees between consecutive combustion events for a 4-stroke V8. Always 90.
+const DEG_PER_EVENT = 90;
+const DEG_PER_CYCLE = 720;
+
+/**
+ * Build the firing table: for each of the 8 events in a cycle, when it happens in crank
+ * degrees, which cylinder it is, and which bank it exhausts through.
+ */
+function firingTable(cfg = {}) {
+  const order = Array.isArray(cfg.firingOrder) && cfg.firingOrder.length >= 2
+    ? cfg.firingOrder.slice()
+    : FIRING_ORDERS.crossplane.order;
+  const cylinders = Number.isFinite(cfg.cylinders) && cfg.cylinders > 0 ? cfg.cylinders : order.length;
+  const perCycle = DEG_PER_CYCLE / cylinders;
+  const events = order.map((cyl, i) => ({
+    index: i,
+    cylinder: cyl,
+    bank: cyl % 2 === 1 ? 0 : 1,
+    crankDeg: i * perCycle,
+    // Phase within the cycle as a fraction, for interpolating between events.
+    phase: (i * perCycle) / DEG_PER_CYCLE,
+  }));
+  return { events, cylinders, perCycle, order };
+}
+
+/**
+ * Convert a crank angle (radians, unwrapped) and rpm into the exact sequence of
+ * combustion events that fall inside [0, windowSec].
+ *
+ * This is the function that guarantees correct timing: it integrates crank angle
+ * against time analytically (angle = angle0 + omega * t) rather than stepping it, so
+ * there is no drift regardless of frame rate. Each event carries its precise time, so
+ * the audio graph schedules a real pop at that instant.
+ */
+function eventsInWindow(crankAngle, rpm, windowSec, cfg = {}) {
+  const table = cfg.__table || firingTable(cfg);
+  const omega = revPerSecond(rpm) * 2 * Math.PI;   // crank rad/s
+  if (!(omega > 0) || windowSec <= 0) return [];
+  const cycleRad = DEG_PER_CYCLE * DEG;
+  const perEventRad = table.perCycle * DEG;
+
+  const out = [];
+  // Which event index are we at now?
+  const startWithin = ((crankAngle % cycleRad) + cycleRad) % cycleRad;
+  const firstIdx = Math.ceil(startWithin / perEventRad - 1e-9);
+  // Walk events forward until the window is exhausted.
+  const maxEvents = Math.ceil((windowSec * omega) / perEventRad) + table.cylinders + 2;
+  for (let k = 0; k < maxEvents; k++) {
+    const idx = firstIdx + k;
+    const eventAngle = idx * perEventRad;
+    const dt = (eventAngle - startWithin) / omega;
+    if (dt > windowSec) break;
+    if (dt < 0) continue;
+    const ev = table.events[((idx % table.cylinders) + table.cylinders) % table.cylinders];
+    out.push({
+      t: dt,
+      cylinder: ev.cylinder,
+      bank: ev.bank,
+      index: ev.index,
+      crankDeg: eventAngle % DEG_PER_CYCLE,
+    });
+  }
+  return out;
+}
+
+/**
+ * Timing check used by the tests and by the audio scheduler: how many events per second
+ * should there be at this rpm, and what is the exact interval between them? For a V8
+ * this is rpm/60*4 events/s at a spacing of (60/rpm)/4 seconds. The interval is what
+ * must stay exact, so the pops do not smear together as the revs rise.
+ */
+function eventTiming(rpm) {
+  const rate = popsPerSecond(rpm);
+  return { rate, interval: rate > 0 ? 1 / rate : Infinity };
+}
+
+
+/**
+ * NA induction character.
+ *
+ * On a naturally aspirated engine the intake is a huge part of the sound: eight
+ * throttle bodies gulping air, with a Helmholtz resonance that climbs with rpm. A
+ * turbo car buries this under spool and compressor noise, which is exactly why an NA V8
+ * sounds so much harder and more immediate. Returns the resonant centre in Hz and a
+ * level, both climbing with rpm.
+ */
+function inductionCharacter(rpm, throttle, redline = 8200) {
+  const rpmN = Math.min(1, Math.max(0, rpm / redline));
+  const load = Math.min(1, Math.max(0, throttle));
+  // The intake resonance tracks the firing frequency's low harmonics as the plenum
+  // empties faster at high rpm.
+  const centre = 380 + rpmN * 2350 + load * 260;
+  const q = 1.6 + rpmN * 2.8 + load * 1.4;
+  // Almost silent off-throttle (closed butterflies), loudest at big throttle high up.
+  const level = (0.10 + load * 0.85) * (0.25 + rpmN * 0.85);
+  return { centre, q, level };
+}
+
+/**
+ * Exhaust pulse character for one combustion event.
+ *
+ * The pulse is not a fixed click: at idle each pop is a soft, low "chuff" because the
+ * exhaust gas velocity is low; at high rpm the gas is fast and the pulse becomes a hard
+ * crack with much more high-frequency content. Returns the band centre and duration for
+ * a single event, both functions of rpm.
+ */
+function pulseCharacter(rpm, redline = 8200) {
+  const rpmN = Math.min(1, Math.max(0, rpm / redline));
+  // Band centre of the combustion "chuff". Geometry sets this: the shorter the pulse,
+  // the higher the centre frequency.
+  const centre = 165 + rpmN * 1250;
+  // Pulse length. Must stay well under the firing interval or consecutive events smear
+  // into a buzz instead of reading as separate pops. At 8200 rpm the interval is 1.83 ms,
+  // so the tail is deliberately kept short.
+  const duration = 0.030 - rpmN * 0.018;
+  return { centre, duration };
 }
 
 export {
   firingConfig, popsPerSecond, revPerSecond, fundamentalHz,
   popSchedule, exhaustHarmonics, limiterCut,
   cylinderCharacter, overrunAmount,
+  firingTable, eventsInWindow, eventTiming, DEG_PER_EVENT, DEG_PER_CYCLE,
+  inductionCharacter, pulseCharacter,
   FIRING_ORDERS, CROSSPLANE_POP_GAIN, FLATPLANE_POP_GAIN,
 };

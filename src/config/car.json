@@ -1,8 +1,10 @@
 {
   "name": "APEX GT3 RWD Coupe",
   "engine": {
+    "type": "na",
     "layout": "crossplane",
     "cylinders": 8,
+    "displacement": 5.2,
     "firingOrder": [
       1,
       8,
@@ -13,7 +15,8 @@
       4,
       3
     ],
-    "note": "Cross-plane V8: uneven 90/180 degree firing gives the characteristic burble."
+    "note": "Naturally aspirated cross-plane V8, 5.2 litre. Every combustion event is scheduled individually off the crank angle so the pop timing is exact for the rpm; the cross-plane order is what gives it the uneven lope. No turbo: induction noise only.",
+    "banks": "odd cylinders to one bank, even to the other"
   },
   "mass": 1480,
   "wheelbase": 2.7,
@@ -46,8 +49,8 @@
     0.76,
     0.66
   ],
-  "redline": 8400,
-  "idle": 1050,
+  "redline": 8200,
+  "idle": 900,
   "shiftUp": 8100,
   "shiftDown": 3400,
   "launchBiteRpm": 2800,
@@ -117,9 +120,13 @@
       390
     ]
   ],
-  "yawDamping": 0.8,
+  "yawDamping": 1.6,
   "yawDamping_note": "Yaw-rate damping in 1/s, applied as a moment about the CG. The lateral/yaw mode is lightly damped by the tyres alone, so a step steering input rings at ~1.3 Hz for seconds. This is the physical damper (dampers + tyre relaxation in a real car), NOT a multiplier on the yaw rate: it does not change the steady-state cornering solution.",
   "maxSteerAngleDeg": 22.0,
   "maxSteerAngleDeg_note": "Road-wheel angle at full lock, in degrees. Real GT3 cars run 20-24 deg: the tyre is already at peak slip well before that. The old code fed the raw -1..1 input into the slip-angle equation as RADIANS, so full lock was 57 deg -- far past the Pacejka peak, which put the front tyre permanently in its fallen-off region and made every corner oscillate.",
-  "pacejka_note": "Magic Formula shape. B=8 with C=2.0 peaks at 8.4 deg, which is where a racing slick actually peaks. The original C=1.55 did not peak until 19 deg, so a front tyre at the slip angles a locked-up car reaches was always past its grip peak and the car oscillated instead of cornering. Peak MAGNITUDE is the compound mu, not D."
+  "pacejka_note": "Magic Formula shape. B=8 with C=2.0 peaks at 8.4 deg, which is where a racing slick actually peaks. The original C=1.55 did not peak until 19 deg, so a front tyre at the slip angles a locked-up car reaches was always past its grip peak and the car oscillated instead of cornering. Peak MAGNITUDE is the compound mu, not D.",
+  "selfAligningTorque": 0.42,
+  "selfAligningTorque_note": "Aligning-torque coefficient: Mz = -k * alpha * Fy per axle. A real tyre twists back toward the direction of travel as its slip angle grows, which is what makes the post-peak region of the Pacejka curve stable. Without it, operating past the force peak is positive feedback and the car slides (the 'slippery as ice' report). 0.35-0.5 is realistic.",
+  "loadSensitivity": 0.1,
+  "loadSensitivity_note": "Fractional tyre mu lost per unit of relative load change about the static axle load. Real tyres are load-sensitive, so the loaded axle has proportionally less grip. This is what gives proper understeer balance under weight transfer."
 }

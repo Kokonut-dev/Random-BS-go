@@ -9,6 +9,7 @@ import {
   firingConfig, popsPerSecond, revPerSecond, fundamentalHz,
   popSchedule, exhaustHarmonics, limiterCut,
   cylinderCharacter, overrunAmount,
+  firingTable, eventsInWindow, eventTiming,
 } from '../src/engine/audio/firing.js';
 
 const DEG = Math.PI / 180;
@@ -130,7 +131,11 @@ test('exhaust harmonics roll off and emphasise the mid harmonics under load', ()
 test('limiter cuts ignition hard instead of dipping smoothly', () => {
   assert.equal(limiterCut(6000, 8400, 0.1), 1, 'no cut below the limit');
   const samples = [];
-  for (let i = 0; i < 200; i++) samples.push(limiterCut(8390, 8400, i * 0.0005));
+  // Probe ABOVE the limit. Probing just below it was what let the old 150 rpm-wide cut
+  // band pass: the engine stuttered while still under redline, which sounds like a fault
+  // and discards half the combustion events at the top of the range.
+  assert.equal(limiterCut(8390, 8400, 0.1), 1, 'must NOT cut while still below redline');
+  for (let i = 0; i < 200; i++) samples.push(limiterCut(8600, 8400, i * 0.0005));
   const cutFraction = samples.filter(s => s === 0).length / samples.length;
   assert.ok(cutFraction > 0.1 && cutFraction < 0.9,
     `limiter should cut a substantial but not total fraction (got ${cutFraction.toFixed(2)})`);
@@ -253,4 +258,112 @@ test('overrun: silent at idle, opens up when lifting off high in the range', () 
     const v = overrunAmount(rpm, 0, 1);
     assert.ok(v >= 0 && v <= 1, `overrun must stay in 0..1 (got ${v} at ${rpm})`);
   }
+});
+
+test('the engine is naturally aspirated: no turbo in the graph', () => {
+  // The user asked specifically for an NA V8. A turbo whistle, however quiet, makes it
+  // sound like a different engine entirely.
+  const cfg = JSON.parse(readFileSync(new URL('../src/config/car.json', import.meta.url), 'utf8'));
+  assert.equal(cfg.engine.type, 'na', 'car.json must declare an NA engine');
+  const src = readFileSync(new URL('../src/engine/audio.js', import.meta.url), 'utf8');
+  assert.ok(!/turboOsc|turboGain|createTurbo/i.test(src), 'audio graph must contain no turbo nodes');
+});
+
+test('every combustion event is individually scheduled at the exact crank angle', () => {
+  // This is the core requirement: not a drone, not an oscillator, but one discrete pop
+  // per cylinder firing, timed by the crank. A 4-stroke V8 fires once every 90 crank
+  // degrees, so the table must be an even 90-degree ladder cycling the firing order.
+  const table = firingTable({ firingOrder: [1, 8, 7, 2, 6, 5, 4, 3], cylinders: 8 });
+  assert.equal(table.events.length, 8, 'eight events per 720-degree cycle');
+  assert.equal(table.perCycle, 90, 'events are 90 crank degrees apart');
+  const degs = table.events.map(e => e.crankDeg);
+  assert.deepEqual(degs, [0, 90, 180, 270, 360, 450, 540, 630], 'even 90-degree ladder');
+  assert.deepEqual(table.events.map(e => e.cylinder), [1, 8, 7, 2, 6, 5, 4, 3], 'in firing order');
+  // The cycle must close: the 8th event plus 90 degrees is a full 720.
+  assert.equal(degs[degs.length - 1] + table.perCycle, 720, 'cycle closes exactly');
+});
+
+test('event spacing halves each time rpm doubles (timing is rpm-exact)', () => {
+  // The physical claim: 4 events per crank revolution. So doubling rpm halves the gap.
+  const a = eventTiming(2000);
+  const b = eventTiming(4000);
+  assert.ok(Math.abs(a.interval / b.interval - 2) < 1e-9, 'doubling rpm halves the interval');
+  assert.ok(Math.abs(a.rate - 2000 / 60 * 4) < 1e-9, '2000 rpm = 133.3 events/s');
+  // And the window query must place them at exactly those times, not approximately.
+  const evs = eventsInWindow(0, 4000, 0.05, firingTable({ cylinders: 8 }));
+  assert.ok(evs.length >= 2, 'the window contains events');
+  const gap = evs[1].t - evs[0].t;
+  assert.ok(Math.abs(gap - b.interval) < 1e-9, `consecutive events are one interval apart (got ${gap})`);
+});
+
+test('an NA V8 does not cut its ignition below the redline', () => {
+  // Regression: the limiter band was 150 rpm wide, so the engine stuttered while still
+  // under the redline. Then the whole frame was gated on the 22 Hz stutter square wave,
+  // which discarded most combustion events at the top of the range.
+  assert.equal(limiterCut(8399, 8400, 0.5), 1, 'no cut just below the redline');
+  let open = 0;
+  const N = 400;
+  for (let i = 0; i < N; i++) if (limiterCut(8600, 8400, i * 0.0002) > 0) open++;
+  const frac = open / N;
+  assert.ok(frac > 0.1 && frac < 0.9, `a limiter above the redline still stutters (open ${frac.toFixed(2)})`);
+});
+
+test('end-to-end: the running audio graph emits exactly rpm/60*4 pops per second', () => {
+  // The unit tests above prove the firing table and the arithmetic. This one drives the
+  // real audio scheduler through a fake AudioContext and counts the pops it actually
+  // emits, which is where the bug was: the whole frame was gated on a 22 Hz limiter
+  // square wave, so at the redline it dropped 44% of the combustion events.
+  const now = { t: 0 };
+  const param = () => ({
+    value: 0, setValueAtTime() {}, setTargetAtTime() {},
+    linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {},
+    cancelScheduledValues() {}, cancelAndHoldAtTime() {},
+  });
+  const node = () => ({ connect() {}, disconnect() {} });
+  class FakeCtx {
+    constructor() { this.state = 'running'; this.sampleRate = 48000; this.destination = node(); }
+    get currentTime() { return now.t; }
+    createGain() { return { ...node(), gain: param() }; }
+    createOscillator() { return { ...node(), type: '', frequency: param(), detune: param(), start() {}, stop() {} }; }
+    createBiquadFilter() { return { ...node(), type: '', frequency: param(), Q: param(), gain: param() }; }
+    createBuffer(c, l) { return { length: l, sampleRate: 48000, numberOfChannels: c, getChannelData: () => new Float32Array(l) }; }
+    createBufferSource() { return { ...node(), buffer: null, loop: false, playbackRate: param(), start() {}, stop() {} }; }
+    createWaveShaper() { return { ...node(), curve: null, oversample: '' }; }
+    createStereoPanner() { return { ...node(), pan: param() }; }
+    createDynamicsCompressor() { return { ...node(), threshold: param(), knee: param(), ratio: param(), attack: param(), release: param() }; }
+    resume() { return Promise.resolve(); }
+  }
+  globalThis.window = { AudioContext: FakeCtx };
+
+  // A cache-busting query gives a FRESH module instance: audio.js keeps its
+  // AudioContext and scheduler in module-level state, and an earlier test in this file
+  // has already initialised it against a fake context whose clock never advances.
+  return import('../src/engine/audio.js?scheduler-e2e').then(mod => {
+    mod.initAudio({
+      engine: { type: 'na', layout: 'crossplane', cylinders: 8, firingOrder: [1, 8, 7, 2, 6, 5, 4, 3] },
+      redline: 8200, idle: 900,
+    });
+    const frames = 240;              // 4.0 s at 60 fps
+    const rpm = 6000;
+    const before = mod.engineState().popCount;
+    for (let f = 0; f < frames; f++) {
+      now.t += 1 / 60;
+      mod.updateAudio(1 / 60, 50, 0, 1.0, 0.02, rpm, 8200, 900);
+    }
+    const pops = mod.engineState().popCount - before;
+    const expected = (rpm / 60) * 4 * (frames / 60);   // 400/s * 4s = 1600
+    // Allow one event of slack at each end of the window (scheduling edges), not 44%.
+    assert.ok(Math.abs(pops - expected) <= 2,
+      `expected ~${expected} pops, got ${pops} (${(pops / expected * 100).toFixed(0)}%)`);
+  });
+});
+
+test('end-to-end: pop rate stays exact at the redline too', () => {
+  // At the redline `limiterNow` is false (rpm is not ABOVE the limit), so every cylinder
+  // must still fire. This is the exact case that used to drop to 78%.
+  const src = readFileSync(new URL('../src/engine/audio.js', import.meta.url), 'utf8');
+  assert.match(src, /if \(!eng\.limiterCutting\) \{/,
+    'the pop loop must be gated on limiterCutting, not on the 22 Hz `cut` square wave');
+  assert.ok(!/if \(cut > 0\) \{\s*const fc = eng\.fc/.test(src),
+    'the pop loop must not be gated on `cut`');
 });

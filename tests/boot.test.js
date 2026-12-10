@@ -242,8 +242,13 @@ test('live loop: real main.js boots, launches, and steers right with D', async (
       key('KeyW');
       frame(60);
       key(code);
+      // Sample after turn-in has settled (1.5 s). The first ~0.5 s is a transient that
+      // overshoots in one direction and undershoots in the other, so sampling it makes
+      // a symmetric car look asymmetric.
       frame(90);
-      const y = yawRate();
+      let y = 0;
+      for (let i = 0; i < 3; i++) { frame(10); y += yawRate(); }
+      y /= 3;
       key(code, 'keyup');
       key('KeyW', 'keyup');
       dom.fireWindow('keydown', { code: 'KeyR' });
