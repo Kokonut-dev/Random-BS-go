@@ -217,3 +217,59 @@ test('the circuit has no undrivable kink', () => {
   assert.ok(minRadius > 25,
     `tightest corner must be a drivable radius, got ${minRadius.toFixed(0)}m`);
 });
+
+test('a held steering input reaches a steady corner instead of oscillating', () => {
+  // Regression: the lateral/yaw mode was so lightly damped that holding full lock rang
+  // at ~1.3 Hz for seconds, alternately pulling 0.2 g and 1.3 g. Every corner was a
+  // fight. The fix is a yaw-rate damper applied as a moment about the CG (see
+  // yawDamping in car.json), which is physically what dampers and tyre relaxation do.
+  const s = createCarState(0, 0, 0);
+  s.vz = -35;
+  const input = { steer: 1, throttle: 0.5, brake: 0, handbrake: false };
+  let minYaw = Infinity, maxYaw = -Infinity;
+  const steps = 120 * 12;
+  for (let i = 0; i < steps; i++) {
+    stepVehicle(s, input, DT, null, carCfg, tyreCfg);
+    if (i > steps * 0.75) { minYaw = Math.min(minYaw, s.yawRate); maxYaw = Math.max(maxYaw, s.yawRate); }
+  }
+  const wobble = maxYaw - minYaw;
+  assert.ok(wobble < 0.1, `held lock must settle, yaw wobble was ${wobble.toFixed(3)} rad/s`);
+  // And it must actually be turning, not just damped into a straight line.
+  assert.ok(Math.abs(s.yawRate) > 0.05, `car must still be cornering (yaw ${s.yawRate.toFixed(3)})`);
+});
+
+test('cornering reaches GT3 load rather than a fraction of the available grip', () => {
+  // The tyres offer ~1.42 mu, so the car should be able to corner near the limit, not
+  // wheeze round at 0.3-0.7 g. Hold speed with a simple governor so this measures the
+  // grip ceiling rather than however fast the throttle happened to drive the car.
+  // Full lock at ~20 m/s is the geometry-limited (hairpin) case.
+  const s = createCarState(0, 0, 0);
+  s.vz = -21;
+  let tel, best = 0;
+  for (let i = 0; i < 120 * 10; i++) {
+    const v = Math.hypot(s.vx, s.vz);
+    const throttle = Math.max(0, Math.min(1, 0.35 + (21 - v) * 0.4));
+    tel = stepVehicle(s, { steer: 1, throttle, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+    const vv = Math.hypot(s.vx, s.vz);
+    best = Math.max(best, (vv * Math.abs(tel.yawRate)) / 9.81);
+  }
+  assert.ok(best > 1.2, `full lock should reach near the grip limit (best ${best.toFixed(2)} g)`);
+});
+
+test('steering input is scaled to a real road-wheel angle, not used as radians', () => {
+  // ackermannAngles used to feed the normalised -1..1 input straight into the slip
+  // equation as radians, so full lock was 57 deg. A GT3 runs ~20-24 deg at the road
+  // wheel, and the tyre peaks near 8 deg of slip.
+  const full = ackermannAngles(1, carCfg);
+  const outerDeg = full.outer * 180 / Math.PI;
+  const innerDeg = full.inner * 180 / Math.PI;
+  assert.ok(outerDeg > 15 && outerDeg < 30, `outer full-lock angle should be GT3-like (got ${outerDeg.toFixed(1)} deg)`);
+  assert.ok(innerDeg > outerDeg, 'inner wheel turns tighter than the outer one (Ackermann)');
+  // Mid input must be roughly proportional, not a jump straight to full lock.
+  // (Ackermann is not exactly linear because the inner/outer split depends on the
+  // turn radius, so compare against proportionality with a tolerance.)
+  const half = ackermannAngles(0.5, carCfg);
+  const halfDeg = half.outer * 180 / Math.PI;
+  assert.ok(halfDeg > outerDeg * 0.35 && halfDeg < outerDeg * 0.65,
+    `half input should give roughly half the angle (got ${halfDeg.toFixed(1)} vs ${outerDeg.toFixed(1)} deg)`);
+});

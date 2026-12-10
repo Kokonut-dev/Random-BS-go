@@ -109,6 +109,16 @@ function render(alpha) {
     if (carRig.steerPivots[0]) carRig.steerPivots[0].rotation.y = -steerAngles.left * 1.35;
     if (carRig.steerPivots[1]) carRig.steerPivots[1].rotation.y = -steerAngles.right * 1.35;
     for (const w of carRig.wheelGroups) w.spinGroup.rotation.x = wheelSpin;
+    // Brake discs glow with heat. Heat builds with brake pressure and speed, and cools
+    // once you are off the pedal, so the discs are only orange after real stopping work.
+    const braking = lastInput.brake * Math.min(1, Math.abs(lastTel.vf) / 45);
+    for (const w of carRig.wheelGroups) {
+      w.heat = Math.max(0, Math.min(1, (w.heat || 0) + braking * frameDt * 2.4 - frameDt * 0.55));
+      if (w.glow) {
+        w.glow.material.opacity = w.heat * 0.62;
+        w.glow.material.color.setRGB(1, 0.20 + w.heat * 0.35, 0.02);
+      }
+    }
     // Camera
     const speed = Math.hypot(state.vx, state.vz);
     const cam = chaseCam.update(frameDt, state, track, speed);

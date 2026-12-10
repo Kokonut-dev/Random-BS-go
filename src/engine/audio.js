@@ -22,6 +22,7 @@
 
 import {
   firingConfig, popsPerSecond, fundamentalHz, exhaustHarmonics, limiterCut,
+  cylinderCharacter, overrunAmount,
 } from './audio/firing.js';
 
 let AC = null, muted = false, eng = null, limiterActive = false, lastThud = 0;
@@ -138,6 +139,11 @@ function initAudio(carCfg = {}) {
     // order index cycles 1-8-7-2-6-5-4-3 continuously.
     nextPopTime: AC.currentTime,
     popIndex: 0,
+    overrun: 0,
+    prevThrottle: 0,
+    // Precompute per-cylinder character once; it only depends on cylinder number.
+    cylinderChar: Array.from({ length: 9 }, (_, c) =>
+      c === 0 ? null : cylinderCharacter(c, (carCfg.engine && carCfg.engine.layout) || 'crossplane')),
     // car.json keeps the engine block under `engine`; reading carCfg.layout here
     // silently fell back to the defaults, so the configured firing order never applied.
     fc: firingConfig(carCfg.engine || {}),
@@ -183,19 +189,32 @@ function shiftSound() {
  * Fire one combustion pulse into a bank: a noise burst (the "chuff") plus a low
  * sine body (the "thump"). Short and sharp so fast firing rates stay separated.
  */
-function firePop(at, bankIdx, gain, rpm, throttle) {
+function firePop(at, bankIdx, gain, rpm, throttle, character, overrun = 0) {
   const voice = claimVoice(at);
   if (!voice) return;
   const rpmN = Math.min(1, rpm / eng.cfg.redline);
-  const dur = 0.055 + 0.045 * (1 - rpmN);
+  // Per-cylinder length skew: without it all eight pops are identical and the ear
+  // locks onto the repetition, which is what makes a sample-free engine sound synthetic.
+  const ch = character || { centre: 1, length: 1, level: 1 };
+  const dur = (0.055 + 0.045 * (1 - rpmN)) * ch.length;
+  gain *= ch.level;
 
   // Combustion noise band rises with rpm: a lazy chuff at idle, a crack at redline.
-  const bandHz = 140 + rpmN * 900 + throttle * 140;
+  // `centre` shifts it per cylinder so the firing order is audible in the timbre.
+  const bandHz = (140 + rpmN * 900 + throttle * 140) * ch.centre;
   voice.bp.frequency.setValueAtTime(bandHz, at);
   voice.bp.Q.setValueAtTime(1.2 + rpmN * 0.9, at);
   voice.srcGain.gain.setValueAtTime(0, at);
   voice.srcGain.gain.linearRampToValueAtTime(gain * (0.55 + 0.45 * throttle), at + 0.004);
   voice.srcGain.gain.exponentialRampToValueAtTime(0.0008, at + dur);
+  // Overrun: an unburnt charge igniting in the pipe is much sharper and louder than a
+  // normal combustion pulse, and it spikes the high band for a moment.
+  if (overrun > 0) {
+    voice.bp.frequency.setValueAtTime(bandHz * (1.7 + overrun * 1.5), at + 0.002);
+    voice.bp.Q.setValueAtTime(2.6, at + 0.002);
+    voice.srcGain.gain.setValueAtTime(gain * (1.5 + overrun * 1.9), at + 0.006);
+    voice.srcGain.gain.exponentialRampToValueAtTime(0.0008, at + dur * 0.55);
+  }
 
   // Cylinder-pressure thump an octave below the firing frequency.
   const bodyHz = Math.max(45, fundamentalHz(rpm) * 0.5);
@@ -269,15 +288,30 @@ function updateAudio(dt, vf, vl, throttle, alphaR, rpm, redline, idle) {
         eng.nextPopTime = AC.currentTime;
       }
       while (eng.nextPopTime < horizon && guard++ < 64) {
-        const i = eng.popIndex % 8;
-        firePop(eng.nextPopTime, fc.banks[i], fc.gains[i], rpm, thr);
-        eng.popIndex = (eng.popIndex + 1) % 8;
+        const i = eng.popIndex % fc.cylinders;
+        const cyl = fc.order[i];
+        const ch = eng.cylinderChar[cyl] || null;
+        // Overrun crackle: while the throttle is shut above ~30% rpm, a random share of
+        // the pops get the banger treatment. Randomness is correct here -- an overrun
+        // is irregular by nature; a repeating pattern sounds like a fault.
+        const bang = eng.overrun > 0 && Math.random() < eng.overrun * 0.75;
+        firePop(eng.nextPopTime, fc.banks[i], fc.gains[i], rpm, thr, ch, bang ? eng.overrun : 0);
+        eng.popIndex = (eng.popIndex + 1) % fc.cylinders;
         eng.nextPopTime += interval;
       }
     } else {
       eng.nextPopTime = AC.currentTime;
     }
   }
+
+  // ---- overrun / lift-off state
+  //
+  // A V8 gets its voice on the overrun. Track how far the throttle has been cut and
+  // how high up the rev range, then let the scheduler sprinkle crackles into the
+  // firing order. Smoothed so a stab of throttle does not click.
+  const overrunTarget = overrunAmount(rpm, thr, eng.prevThrottle, redline || cfg.redline);
+  eng.prevThrottle = thr;
+  eng.overrun += (overrunTarget - eng.overrun) * Math.min(1, dt * 9);
 
   // ---- exhaust resonator tracks the firing frequency
   const f0 = fundamentalHz(rpm);                 // 4 pops/rev => rpm/60*4
@@ -286,9 +320,16 @@ function updateAudio(dt, vf, vl, throttle, alphaR, rpm, redline, idle) {
   eng.exhaustRes.frequency.setTargetAtTime(Math.max(80, f0 * 1.6), t, 0.02);
   eng.exhaustRes.Q.setTargetAtTime(0.9 + rpmN * 1.1, t, 0.05);
   eng.exhaustLP.frequency.setTargetAtTime(700 + rpmN * 3800 + thr * 1400, t, 0.04);
-  eng.exhaustGain.gain.setTargetAtTime((0.30 + thr * 0.40) * (0.6 + energy * 0.9) * cut, t, 0.03);
+  // On the overrun the pipe is still hot but there is almost no flow, so the steady
+  // component drops away and leaves room for the crackles.
+  const exhaustLevel = (0.30 + thr * 0.40) * (0.6 + energy * 0.9) * cut * (1 - eng.overrun * 0.45);
+  eng.exhaustGain.gain.setTargetAtTime(exhaustLevel, t, 0.03);
   eng.bank[0].g.gain.setTargetAtTime(1, t, 0.02);
   eng.bank[1].g.gain.setTargetAtTime(1, t, 0.02);
+  // Push the pipe's resonance up as it cleans out, which is what makes a lifted V8
+  // go hard and hollow rather than just quiet.
+  eng.exhaustRes.frequency.setTargetAtTime(
+    Math.max(80, f0 * (1.6 + eng.overrun * 1.1)), t, 0.04);
 
   // ---- intake: resonant peak rises with rpm, level follows throttle
   eng.intakeBP.frequency.setTargetAtTime(700 + rpmN * 2600 + thr * 500, t, 0.05);

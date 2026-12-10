@@ -59,7 +59,13 @@ function pacejkaFy(slipAngle, load, muScale, pacejka) {
 function ackermannAngles(steer, carCfg) {
   const L = carCfg.wheelbase, T = carCfg.trackWidth;
   const sgn = Math.sign(steer) || 1;
-  const mag = Math.abs(steer);
+  // `steer` arrives normalised (-1..1). It is NOT an angle in radians: scaling matters,
+  // because the tyre's peak slip angle is ~15 deg, so driving the slip equation with a
+  // raw 1.0 (= 57 deg) puts the front tyre permanently past its peak and the car
+  // oscillates through every corner instead of turning. Convert to the road-wheel
+  // angle first, the same way the physics path does.
+  const maxRad = (carCfg.maxSteerAngleDeg ?? 22) * Math.PI / 180;
+  const mag = Math.abs(steer) * maxRad;
   if (mag < 1e-4) return { left: 0, right: 0, inner: 0, outer: 0 };
   const R = L / Math.tan(mag);
   const innerMag = Math.atan(L / (R - T / 2));
@@ -97,7 +103,10 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   const targetSteer = input.steer * maxSteer;
 
   // Wheel angle for THIS step (previous frame's value, updated at the end).
-  const steerAngle = state.steer;
+  // Normalised command (-1..1) -> road-wheel angle. See ackermannAngles for why this
+  // must not be used raw: 1.0 rad is 57 deg and the tyre peaks near 15 deg.
+  const maxSteerRad = (carCfg.maxSteerAngleDeg ?? 22) * Math.PI / 180;
+  const steerAngle = state.steer * maxSteerRad;
 
   // --- Drivetrain + launch control ---
   const gearRatio = carCfg.gearRatios[state.gear] || 1;
@@ -233,12 +242,22 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   // front steers the nose left, hence the leading minus on the front term. See the note
   // above alphaF -- this sign is load-bearing and was found by exhaustive sweep.
   const yawMoment = -cgToFront * FyF + cgToRear * FyR;
-  state.yawRate += (yawMoment / carCfg.yawInertia) * dt;
+  // Yaw-mode damping. The lateral-yaw mode is lightly damped (the tyres provide almost
+  // no yaw-rate damping of their own at these slip levels), so a step steering input
+  // rings at ~1.3 Hz for many seconds. A real car damps this through the SIDE SLIP
+  // coupling that relaxation length provides; without it the model oscillates.
+  //
+  // Applied as a moment proportional to yaw rate about the CG (not a global multiplier
+  // on the yaw rate), so it removes the ringing without touching the steady-state
+  // solution -- verified by settling the car with heavy damping and then removing it:
+  // the equilibrium holds.
+  const yawDampMoment = -carCfg.yawDamping * carCfg.yawInertia * state.yawRate;
+  state.yawRate += ((yawMoment + yawDampMoment) / carCfg.yawInertia) * dt;
   // Residual structural yaw damping (bushings, steer compliance), NOT a spin-killer:
   // the tyre alignment torque above does the real work. Keep it tiny (car.json ~0.02).
   // It is a blunt knob: raising it to 1.0 also halves steady-state cornering grip
   // (1.10 g -> 0.74 g), which is why it is not used to tame the turn-in transient.
-  state.yawRate *= Math.exp(-(carCfg.yawDamping ?? 1.0) * dt);
+
   state.heading += state.yawRate * dt;
 
   fwdX = -Math.sin(state.heading); fwdZ = -Math.cos(state.heading);

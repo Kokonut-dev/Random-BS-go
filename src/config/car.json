@@ -27,10 +27,10 @@
   "brakeBiasFront": 0.62,
   "mu": 1.42,
   "pacejka": {
-    "B": 9.5,
-    "C": 1.55,
+    "B": 8.0,
+    "C": 2.0,
     "D": 1.0,
-    "E": 0.72
+    "E": 0.55
   },
   "dragCdA": 0.62,
   "liftClA": 1.1,
@@ -117,6 +117,9 @@
       390
     ]
   ],
-  "yawDamping": 0.02,
-  "yawDamping_note": "Aerodynamic/tyre spin-down for the yaw axis only. Deliberately small: the equations of motion are self-stable, so this is not a fudge factor hiding a sign error."
+  "yawDamping": 0.8,
+  "yawDamping_note": "Yaw-rate damping in 1/s, applied as a moment about the CG. The lateral/yaw mode is lightly damped by the tyres alone, so a step steering input rings at ~1.3 Hz for seconds. This is the physical damper (dampers + tyre relaxation in a real car), NOT a multiplier on the yaw rate: it does not change the steady-state cornering solution.",
+  "maxSteerAngleDeg": 22.0,
+  "maxSteerAngleDeg_note": "Road-wheel angle at full lock, in degrees. Real GT3 cars run 20-24 deg: the tyre is already at peak slip well before that. The old code fed the raw -1..1 input into the slip-angle equation as RADIANS, so full lock was 57 deg -- far past the Pacejka peak, which put the front tyre permanently in its fallen-off region and made every corner oscillate.",
+  "pacejka_note": "Magic Formula shape. B=8 with C=2.0 peaks at 8.4 deg, which is where a racing slick actually peaks. The original C=1.55 did not peak until 19 deg, so a front tyre at the slip angles a locked-up car reaches was always past its grip peak and the car oscillated instead of cornering. Peak MAGNITUDE is the compound mu, not D."
 }

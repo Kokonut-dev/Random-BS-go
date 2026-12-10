@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import {
   firingConfig, popsPerSecond, revPerSecond, fundamentalHz,
   popSchedule, exhaustHarmonics, limiterCut,
+  cylinderCharacter, overrunAmount,
 } from '../src/engine/audio/firing.js';
 
 const DEG = Math.PI / 180;
@@ -215,4 +216,41 @@ test('every pop is 90 crank degrees apart for a V8 (720 degree cycle)', () => {
   const deg = fc.gaps.map(g => Math.round(g));
   assert.deepEqual(deg, [90, 90, 90, 90, 90, 90, 90, 90], 'a 4-stroke V8 fires 8 times per 720 deg');
   assert.equal(fc.gaps.reduce((a, b) => a + b, 0), 720, 'one full cycle sums to 720 deg');
+});
+
+test('each cylinder has its own exhaust character (not 8 identical pops)', () => {
+  // If all eight pops are identical the engine reads as a machine gun: the ear locks
+  // onto the repetition and it sounds synthesised no matter how good the rhythm is.
+  const ch = [1, 8, 7, 2, 6, 5, 4, 3].map(c => cylinderCharacter(c, 'crossplane'));
+  const centres = new Set(ch.map(c => c.centre.toFixed(4)));
+  assert.equal(centres.size, 8, 'every cylinder must have a distinct spectral centre');
+  const lengths = new Set(ch.map(c => c.length.toFixed(4)));
+  assert.equal(lengths.size, 8, 'every cylinder must have a distinct pulse length');
+  // And the spread has to be wide enough to actually be audible, not a rounding wobble.
+  const c = ch.map(x => x.centre);
+  assert.ok(Math.max(...c) - Math.min(...c) > 0.25, 'centre spread must be audible across the order');
+});
+
+test('cylinder character is deterministic and assigns banks by parity', () => {
+  const a = cylinderCharacter(5, 'crossplane');
+  const b = cylinderCharacter(5, 'crossplane');
+  assert.deepEqual(a, b, 'same cylinder must always produce the same character');
+  assert.equal(cylinderCharacter(1).bank, 0, 'odd cylinders feed one bank');
+  assert.equal(cylinderCharacter(2).bank, 1, 'even cylinders feed the other');
+});
+
+test('overrun: silent at idle, opens up when lifting off high in the range', () => {
+  assert.equal(overrunAmount(1050, 0, 0), 0, 'idle with a closed throttle produces no overrun');
+  // Lifting off near the limiter is the loudest case.
+  const lift = overrunAmount(7000, 0, 1);
+  assert.ok(lift > 0.8, `lift at 7000 rpm should be near maximum (got ${lift})`);
+  // Part throttle is not an overrun.
+  assert.ok(overrunAmount(7000, 0.4, 0.4) < 0.1, 'part throttle must not crackle');
+  // Low in the range there is not enough exhaust energy.
+  assert.ok(overrunAmount(2500, 0, 1) < overrunAmount(7000, 0, 1), 'overrun scales with rpm');
+  // Always bounded.
+  for (const rpm of [0, 1000, 5000, 9000]) {
+    const v = overrunAmount(rpm, 0, 1);
+    assert.ok(v >= 0 && v <= 1, `overrun must stay in 0..1 (got ${v} at ${rpm})`);
+  }
 });
