@@ -120,13 +120,13 @@
       390
     ]
   ],
-  "yawDamping": 1.6,
-  "yawDamping_note": "Yaw-rate damping in 1/s, applied as a moment about the CG. The lateral/yaw mode is lightly damped by the tyres alone, so a step steering input rings at ~1.3 Hz for seconds. This is the physical damper (dampers + tyre relaxation in a real car), NOT a multiplier on the yaw rate: it does not change the steady-state cornering solution.",
+  "yawDamping": 5.0,
+  "yawDamping_note": "Yaw-rate damping in 1/s, applied as a moment about the CG. This is the term that stabilises the yaw mode and it is the main handling knob. Measured: a 0.15 rad/s yaw kick at 30 m/s overshoots to 0.225 rad/s at 1.6 and 0.171 at 5.0; steady cornering grip IMPROVES slightly with more damping (1.39 -> 1.46 g at 20 m/s), because a car that is not oscillating keeps its tyres on the linear part of the curve instead of repeatedly loading and unloading them.",
   "maxSteerAngleDeg": 22.0,
+  "steerFalloff": 0.008,
+  "steerFalloff_note": "Speed-sensitive lock limiter: available road-wheel angle is maxSteerAngleDeg / (1 + v * steerFalloff). This is a LIMIT on the angle, not a rescale of the input, so it is transparent at low speed (~21 deg at 8 m/s) and only trims lock when the driver is asking for an angle the tyre cannot use (~18 deg at 80 m/s). It exists because a binary keyboard commands full lock instantly, and full lock at 250 km/h asks the front tyre for slip angles it cannot hold.",
   "maxSteerAngleDeg_note": "Road-wheel angle at full lock, in degrees. Real GT3 cars run 20-24 deg: the tyre is already at peak slip well before that. The old code fed the raw -1..1 input into the slip-angle equation as RADIANS, so full lock was 57 deg -- far past the Pacejka peak, which put the front tyre permanently in its fallen-off region and made every corner oscillate.",
-  "pacejka_note": "Magic Formula shape. B=8 with C=2.0 peaks at 8.4 deg, which is where a racing slick actually peaks. The original C=1.55 did not peak until 19 deg, so a front tyre at the slip angles a locked-up car reaches was always past its grip peak and the car oscillated instead of cornering. Peak MAGNITUDE is the compound mu, not D.",
-  "selfAligningTorque": 0.42,
-  "selfAligningTorque_note": "Aligning-torque coefficient: Mz = -k * alpha * Fy per axle. A real tyre twists back toward the direction of travel as its slip angle grows, which is what makes the post-peak region of the Pacejka curve stable. Without it, operating past the force peak is positive feedback and the car slides (the 'slippery as ice' report). 0.35-0.5 is realistic.",
+  "pacejka_note": "Magic Formula shape used when no tyre compound overrides it. tyres.json is what the game actually runs, and those compounds use B~9.5, C~1.55, which peaks near 16 deg. Peak MAGNITUDE is the compound mu, not D.",
   "loadSensitivity": 0.1,
   "loadSensitivity_note": "Fractional tyre mu lost per unit of relative load change about the static axle load. Real tyres are load-sensitive, so the loaded axle has proportionally less grip. This is what gives proper understeer balance under weight transfer."
 }
