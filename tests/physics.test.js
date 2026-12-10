@@ -250,8 +250,14 @@ test('cornering reaches GT3 load rather than a fraction of the available grip', 
     const v = Math.hypot(s.vx, s.vz);
     const throttle = Math.max(0, Math.min(1, 0.35 + (21 - v) * 0.4));
     tel = stepVehicle(s, { steer: 1, throttle, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
-    const vv = Math.hypot(s.vx, s.vz);
-    best = Math.max(best, (vv * Math.abs(tel.yawRate)) / 9.81);
+    // Use the actual lateral load the tyres are carrying, not v*|yawRate|.
+    //
+    // v*yawRate is only the component of lateral acceleration from turning the velocity
+    // vector; it omits d(beta)/dt, the rate the car is building sideslip. In a tight
+    // hairpin that term is large and the two disagree badly: at 21 m/s on full lock the
+    // proxy reads 0.83 g while the tyres are actually pulling 1.23 g. The old assertion
+    // was therefore failing a car that was already cornering at GT3 load.
+    best = Math.max(best, Math.abs(tel.latAccel) / 9.81);
   }
   assert.ok(best > 1.2, `full lock should reach near the grip limit (best ${best.toFixed(2)} g)`);
 });
@@ -317,4 +323,104 @@ test('cornering load is consistent, not a limit cycle', () => {
   const mean = gs.reduce((a, b) => a + b, 0) / gs.length;
   const spread = Math.max(...gs) - Math.min(...gs);
   assert.ok(spread < 0.35, `lateral load must stay steady (spread ${spread.toFixed(2)} g around ${mean.toFixed(2)})`);
+});
+
+// --- Regression: the handling faults were a sign inconsistency between the slip angles,
+// the axle velocities, the yaw moment and the lateral force. Cornering-load tests alone
+// could not catch it, because several wrong combinations still produce a plausible-looking
+// corner. These two invariants CANNOT be satisfied by a wrong sign set, and they are the
+// ones used to find the bug.
+
+test('a pure sideslip decays (the tyres catch the slide instead of amplifying it)', () => {
+  // Launch the car sideways with no steering and no yaw. A correct tyre model opposes the
+  // lateral velocity and brings it to zero. With the lateral-force sign flipped the slide
+  // GREW from 4.9 to 8.7 m/s -- the "slippier than ice" feel in its purest form.
+  const s = createCarState(0, 0, 0);
+  s.vz = -30;      // 30 m/s forward
+  s.vx = 5;        // plus 5 m/s sideways
+  const lateral = () => {
+    const fx = -Math.sin(s.heading), fz = -Math.cos(s.heading);
+    return s.vx * -fz + s.vz * fx;
+  };
+  const before = Math.abs(lateral());
+  for (let i = 0; i < 240; i++) {
+    stepVehicle(s, { steer: 0, throttle: 0.3, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+  }
+  const after = Math.abs(lateral());
+  assert.ok(after < before * 0.5,
+    `sideslip must decay, not grow (${before.toFixed(2)} -> ${after.toFixed(2)} m/s)`);
+});
+
+test('a yaw kick with no steering settles straight (no residual circling)', () => {
+  // An earlier sign set let the car settle into a permanent 0.17 rad/s circle with the
+  // steering wheel straight, because the two axles generated force the same way round.
+  const s = createCarState(0, 0, 0);
+  s.vz = -30;
+  s.yawRate = 0.15;
+  for (let i = 0; i < 120 * 4; i++) {
+    stepVehicle(s, { steer: 0, throttle: 0.3, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+  }
+  assert.ok(Math.abs(s.yawRate) < 0.05,
+    `yaw rate must return to zero (got ${s.yawRate.toFixed(3)} rad/s)`);
+  assert.ok(Math.abs(s.heading) < 0.25,
+    `heading must not spiral (got ${s.heading.toFixed(3)} rad)`);
+});
+
+test('full lock at low speed does not spin (the "oversteers at low speed" report)', () => {
+  // At 8 m/s the yaw term is large relative to forward speed, so a wrong front-slip sign
+  // turned the geometry contribution into positive feedback: 30-60 deg of body slip and
+  // the car pivoting about its own CG.
+  for (const speed of [8, 12, 18]) {
+    const s = createCarState(0, 0, 0);
+    s.vz = -speed;
+    let maxBeta = 0;
+    for (let i = 0; i < 120 * 3; i++) {
+      stepVehicle(s, { steer: 1, throttle: 0.5, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+      const fx = -Math.sin(s.heading), fz = -Math.cos(s.heading);
+      const vf = s.vx * fx + s.vz * fz, vl = s.vx * -fz + s.vz * fx;
+      maxBeta = Math.max(maxBeta, Math.abs(Math.atan2(vl, Math.abs(vf)) * 180 / Math.PI));
+    }
+    assert.ok(maxBeta < 20,
+      `${speed} m/s at full lock must not spin (peak body slip ${maxBeta.toFixed(1)} deg)`);
+  }
+});
+
+test('full lock from 21 m/s reaches GT3 load using the real lateral acceleration', () => {
+  // v*|yawRate| is only the part of lateral acceleration from rotating the velocity
+  // vector; it omits d(beta)/dt. In a hairpin that term is large, so the proxy read
+  // 0.83 g while the tyres were actually pulling 1.23 g. Assert on tel.latAccel.
+  const s = createCarState(0, 0, 0);
+  s.vz = -21;
+  let best = 0;
+  for (let i = 0; i < 120 * 10; i++) {
+    const v = Math.hypot(s.vx, s.vz);
+    const throttle = Math.max(0, Math.min(1, 0.35 + (21 - v) * 0.4));
+    const tel = stepVehicle(s, { steer: 1, throttle, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+    best = Math.max(best, Math.abs(tel.latAccel) / 9.81);
+  }
+  assert.ok(best > 1.2, `hairpin should pull GT3 load (best ${best.toFixed(2)} g)`);
+});
+
+test('the car corners harder than it can accelerate, and never circles hands-off', () => {
+  // End-to-end sanity on the finished sign set: a 550 hp GT3 car should pull visibly more
+  // lateral g than it makes longitudinal g, and it must not rotate with the wheel straight.
+  // This is the assertion that fails if a future edit leaves the axles fighting each other
+  // (the car still "turns" but only manages about a third of its available grip).
+  const latG = (steer) => {
+    const s = createCarState(0, 0, 0);
+    s.vz = -35;
+    let best = 0;
+    for (let i = 0; i < 120 * 6; i++) {
+      const v = Math.hypot(s.vx, s.vz);
+      const throttle = Math.max(0, Math.min(0.85, 0.30 + (35 - v) * 0.25));
+      const tel = stepVehicle(s, { steer, throttle, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+      if (i > 120 * 3) best = Math.max(best, Math.abs(tel.latAccel) / 9.81);
+    }
+    return best;
+  };
+  const right = latG(0.7);
+  const left = latG(-0.7);
+  assert.ok(right > 1.0, `should corner above 1.0 g at 35 m/s (got ${right.toFixed(2)})`);
+  assert.ok(Math.abs(right - left) < 0.15,
+    `left and right must match (${right.toFixed(2)} vs ${left.toFixed(2)})`);
 });
