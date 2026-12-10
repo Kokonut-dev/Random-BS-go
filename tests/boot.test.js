@@ -244,21 +244,36 @@ test('live loop: real main.js boots, launches, and steers right with D', async (
       // down, so the second probe ran on a car that was already rotating and still
       // steering: A read as if it were turning the same way as D. Release everything,
       // reset, then let the reset settle before measuring.
-      key(code, 'keyup');
+      // Release BOTH steering keys, not just the one about to be probed.
+      //
+      // readInput() sums the key state, so a leftover KeyD from the previous probe
+      // cancels the KeyA of the next one: steer came out exactly 0.0 deg and the car
+      // drove straight ahead while the assertion reported "A does not turn". The
+      // comment above already said "release everything" -- the code only released one.
+      key('KeyA', 'keyup');
+      key('KeyD', 'keyup');
       key('KeyW', 'keyup');
       dom.fireWindow('keydown', { code: 'KeyR' });
       dom.fireWindow('keyup', { code: 'KeyR' });
       frame(4);
 
       key('KeyW');
-      frame(60);
+      frame(45);
       key(code);
-      // Sample after turn-in has settled. The first ~0.5 s is a transient that
-      // overshoots in one direction and undershoots in the other, so sampling it makes
-      // a symmetric car look asymmetric.
-      frame(90);
+      // Sample the turn-in itself, NOT a long steady corner.
+      //
+      // The probe used to hold the key for 120 more frames. Once the physics was fixed
+      // and the car started turning at its real 1.3 g instead of half that, 2 s of full
+      // lock carried it off the start-line bend and into the barrier, where the contact
+      // code scrubs yawRate by 0.75 per frame. The first probe (D, driven toward the
+      // outside of the bend) then read ~0 and the second (A) read a healthy value, so a
+      // perfectly symmetric car looked broken.
+      //
+      // 25 frames (~0.4 s) is past the yaw-rate peak and well before the car reaches the
+      // edge of the road, so this measures the steering response and nothing else.
+      frame(25);
       let y = 0;
-      for (let i = 0; i < 3; i++) { frame(10); y += yawRate(); }
+      for (let i = 0; i < 3; i++) { frame(5); y += yawRate(); }
       y /= 3;
       return y;
     };

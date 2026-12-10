@@ -1,8 +1,53 @@
 {
   "defaultCompound": "medium",
   "compounds": {
-    "soft":   { "label": "Racing Soft",   "mu": 1.48, "pacejka": { "B": 10.2, "C": 1.58, "D": 1.0, "E": 0.70 }, "offTrackMu": 0.42, "gravelMu": 0.33 },
-    "medium": { "label": "Racing Medium", "mu": 1.42, "pacejka": { "B": 9.5,  "C": 1.55, "D": 1.0, "E": 0.72 }, "offTrackMu": 0.42, "gravelMu": 0.33 },
-    "hard":   { "label": "Racing Hard",   "mu": 1.36, "pacejka": { "B": 8.8,  "C": 1.52, "D": 1.0, "E": 0.74 }, "offTrackMu": 0.42, "gravelMu": 0.33 }
-  }
+    "soft": {
+      "label": "Racing Soft",
+      "mu": 1.48,
+      "pacejka": {
+        "B": 6.7,
+        "C": 1.94,
+        "D": 1.0,
+        "E": -0.6
+      },
+      "offTrackMu": 0.42,
+      "gravelMu": 0.33,
+      "peakSlipDeg": 8.0,
+      "relaxationLengthFront": 0.5,
+      "relaxationLengthRear": 0.6
+    },
+    "medium": {
+      "label": "Racing Medium",
+      "mu": 1.42,
+      "pacejka": {
+        "B": 6.5,
+        "C": 1.89,
+        "D": 1.0,
+        "E": -0.6
+      },
+      "offTrackMu": 0.42,
+      "gravelMu": 0.33,
+      "peakSlipDeg": 8.5,
+      "relaxationLengthFront": 0.55,
+      "relaxationLengthRear": 0.65
+    },
+    "hard": {
+      "label": "Racing Hard",
+      "mu": 1.36,
+      "pacejka": {
+        "B": 5.8,
+        "C": 1.94,
+        "D": 1.0,
+        "E": -0.4
+      },
+      "offTrackMu": 0.42,
+      "gravelMu": 0.33,
+      "peakSlipDeg": 9.5,
+      "relaxationLengthFront": 0.6,
+      "relaxationLengthRear": 0.7
+    }
+  },
+  "note": "Tyre compounds. The Magic Formula coefficients are FITTED, not guessed: each set is solved so the peak of the force curve lands on a realistic slip angle and the initial slope matches a realistic cornering stiffness. Source values used as targets: racing slicks peak at 6-10 deg of slip (road tyres 8-10 deg), and a 4 kN cornering load with mu ~1.4 gives roughly 1,100-1,400 N per degree of slip angle.",
+  "peakSlipDeg_note": "Slip angle at which each compound reaches peak lateral force. The previous coefficients (B=9.5, C=1.55, E=0.72) put the peak at 15.8 deg -- nearly double what a racing tyre does. That is not a cosmetic difference: the local cornering stiffness dFy/da at 11 deg on that curve is ~5,900 N/rad against ~109,000 N/rad at 2 deg, so the front tyre spent every corner on a branch where it had 5% of its low-slip stiffness. The car could not counter a yaw disturbance, so the yaw mode rang for seconds and grip averaged far below mu.",
+  "relaxationLengthFront_note": "Tyre relaxation length, metres. A pneumatic tyre needs to roll a characteristic DISTANCE before its lateral force reaches the steady-state value for its current slip angle (Pacejka's rule of thumb: of the order of the wheel radius; measured car values 0.2-0.8 m, longer under higher load). The force lag time constant is relaxationLength / speed, so it is slow at low speed (stable, progressive) and fast at high speed (responsive) -- the opposite of the old artificial yaw damper, and the reason a real car feels settled in a car park and darty at 200 km/h."
 }

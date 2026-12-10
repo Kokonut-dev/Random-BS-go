@@ -40,7 +40,13 @@ function updateDebugHUD(tel, fps, camMode, validation) {
     `vf ${tel.vf.toFixed(1)} m/s  ${kmh} km/h`,
     `rpm ${Math.round(tel.rpm)}  gear ${tel.gear}  clutch ${(tel.clutchEngagement * 100).toFixed(0)}%${tel.launchHold ? '  LAUNCH-HOLD' : ''}`,
     `alphaF ${aF}deg  alphaR ${aR}deg`,
-    `FyF ${Math.round(tel.FyF)}N  FyR ${Math.round(tel.FyR)}N`,
+    `FyF ${Math.round(tel.FyF)}N  FyR ${Math.round(tel.FyR)}N  latG ${(tel.latAccel / 9.81).toFixed(2)}`,
+    // Per-wheel vertical load. This is the setup readout that actually explains the
+    // car's balance: the axle carrying more of the lateral transfer loses more grip,
+    // and tyre mu falls with load. Order is FL FR RL RR.
+    tel.wheelLoads
+      ? `Fz FL ${Math.round(tel.wheelLoads[0])} FR ${Math.round(tel.wheelLoads[1])} RL ${Math.round(tel.wheelLoads[2])} RR ${Math.round(tel.wheelLoads[3])}N`
+      : '',
     `onTrackDist ${tel.onTrackDist.toFixed(1)}m  side ${tel.side.toFixed(1)}  idx ${tel.idx}`,
     `yawRate ${tel.yawRate.toFixed(2)}  steer ${(tel.steer * 57.2958).toFixed(1)}deg`,
     `camMode ${camMode}  FPS ${fps}`,
@@ -50,7 +56,7 @@ function updateDebugHUD(tel, fps, camMode, validation) {
       ? `track OK len ${validation.length.toFixed(0)}m minDist ${validation.minNonAdjacentDist.toFixed(1)}m CV ${(validation.radiiCv * 100).toFixed(1)}%`
       : `track FAIL: ${validation.errors.join('; ')}`);
   }
-  el.textContent = lines.join('\n');
+  el.textContent = lines.filter(Boolean).join('\n');
 }
 
 let mapBounds = null;
