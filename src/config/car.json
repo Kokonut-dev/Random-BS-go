@@ -27,7 +27,8 @@
   "wheelRadius": 0.33,
   "finalDrive": 3.85,
   "drivetrainEff": 0.96,
-  "brakeBiasFront": 0.62,
+  "brakeBiasFront": 0.55,
+  "brakeDemandG": 1.25,
   "mu": 1.42,
   "pacejka": {
     "B": 6.5,
