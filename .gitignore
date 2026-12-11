@@ -1,3 +1,7 @@
 node_modules/
 *.log
 .DS_Store
+
+# scratch: local design/trace work and image searches, not part of the build
+.arena/
+image-search/

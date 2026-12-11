@@ -5,11 +5,17 @@ import * as THREE from 'three';
 function buildTrackMesh(scene, track) {
   const { pts, normals, tangents, curv, samples, roadWidth, ctrl } = track;
 
+  // Ribbons sit on the elevation profile, not on y=0. `y` is now an offset ABOVE the
+  // surface, so the asphalt, the centre line and the kerb strip all climb the hill with
+  // the physics surface underneath them and cannot drift apart from it.
+  const elev = track.elev || null;
+  const surf = (i) => (elev ? elev[i % elev.length] : 0);
+
   function buildRibbon(halfW, y, mat, uvRepeat) {
     const pos = [], uv = [], idx = [];
     for (let i = 0; i < samples; i++) {
-      const p = pts[i], n = normals[i];
-      pos.push(p.x + n.x * halfW, y, p.z + n.z * halfW, p.x - n.x * halfW, y, p.z - n.z * halfW);
+      const p = pts[i], n = normals[i], hy = surf(i) + y;
+      pos.push(p.x + n.x * halfW, hy, p.z + n.z * halfW, p.x - n.x * halfW, hy, p.z - n.z * halfW);
       uv.push(0, i * uvRepeat, 1, i * uvRepeat);
       const a = i * 2, b = ((i + 1) % samples) * 2;
       idx.push(a, b, a + 1, b, b + 1, a + 1);
@@ -65,7 +71,7 @@ function buildTrackMesh(scene, track) {
       const cross = t0.x * t.z - t0.z * t.x;
       const side = cross > 0 ? 1 : -1;
       const k = new THREE.Mesh(kerbGeo, ((i / 3) | 0) % 2 ? red : wht);
-      k.position.set(p.x + n.x * side * (roadWidth / 2 + 0.45), 0.06, p.z + n.z * side * (roadWidth / 2 + 0.45));
+      k.position.set(p.x + n.x * side * (roadWidth / 2 + 0.45), surf(i) + 0.06, p.z + n.z * side * (roadWidth / 2 + 0.45));
       k.rotation.y = Math.atan2(t.x, t.z);
       k.rotation.z = side * 0.12;
       k.receiveShadow = true; scene.add(k);
@@ -83,11 +89,11 @@ function buildTrackMesh(scene, track) {
         const p = pts[i], n = normals[i], t = tangents[i];
         const bx = p.x + n.x * side * (roadWidth / 2 + 2.4), bz = p.z + n.z * side * (roadWidth / 2 + 2.4);
         const post = new THREE.Mesh(postGeo, postMat);
-        post.position.set(bx, 0.52, bz); post.rotation.y = Math.atan2(t.x, t.z); post.castShadow = true; scene.add(post);
+        post.position.set(bx, surf(i) + 0.52, bz); post.rotation.y = Math.atan2(t.x, t.z); post.castShadow = true; scene.add(post);
         if (i % 14 === 0) {
           const rail = new THREE.Mesh(railGeo, railMat);
-          rail.position.set(bx, 0.70, bz); rail.rotation.y = Math.atan2(t.x, t.z); rail.castShadow = true; scene.add(rail);
-          const rail2 = rail.clone(); rail2.position.y = 0.42; scene.add(rail2);
+          rail.position.set(bx, surf(i) + 0.70, bz); rail.rotation.y = Math.atan2(t.x, t.z); rail.castShadow = true; scene.add(rail);
+          const rail2 = rail.clone(); rail2.position.y = surf(i) + 0.42; scene.add(rail2);
         }
       }
     }
@@ -134,15 +140,15 @@ function buildTrackMesh(scene, track) {
         new THREE.MeshStandardMaterial({ color: 0xff1a1a, emissive: 0xff0000, emissiveIntensity: 1.2 }));
       l.position.set((i - 2) * 1.1, 6.1, 0.2); g.add(l);
     }
-    g.position.set(p.x, 0, p.z); g.rotation.y = Math.atan2(t.x, t.z); scene.add(g);
+    g.position.set(p.x, surf(0), p.z); g.rotation.y = Math.atan2(t.x, t.z); scene.add(g);
     const line = new THREE.Mesh(new THREE.PlaneGeometry(roadWidth, 0.9), new THREE.MeshBasicMaterial({ color: 0xffffff }));
     line.rotation.x = -Math.PI / 2; line.rotation.z = -Math.atan2(t.x, t.z) + Math.PI / 2;
-    line.position.set(p.x, 0.04, p.z); scene.add(line);
+    line.position.set(p.x, surf(0) + 0.04, p.z); scene.add(line);
     for (let i = 0; i < 12; i++) {
       const sq = new THREE.Mesh(new THREE.PlaneGeometry(roadWidth / 12, 0.9), new THREE.MeshBasicMaterial({ color: i % 2 ? 0xffffff : 0x111111 }));
       sq.rotation.x = -Math.PI / 2; sq.rotation.z = -Math.atan2(t.x, t.z) + Math.PI / 2;
       const off = (i - 5.5) * (roadWidth / 12);
-      sq.position.set(p.x + n.x * off, 0.045, p.z + n.z * off);
+      sq.position.set(p.x + n.x * off, surf(0) + 0.045, p.z + n.z * off);
       scene.add(sq);
     }
   }
@@ -188,8 +194,9 @@ function buildTrackMesh(scene, track) {
       const c = new THREE.Mesh(new THREE.SphereGeometry(0.22, 6, 6), new THREE.MeshStandardMaterial({ color: Math.random() > 0.5 ? 0xffffff : 0xffd000 }));
       c.position.set((Math.random() - 0.5) * 34, 2.2 + Math.random() * 6.5, (Math.random() - 0.5) * 4); gs.add(c);
     }
-    const sp = pts[Math.floor(samples * 0.12)], sn = normals[Math.floor(samples * 0.12)];
-    gs.position.set(sp.x + sn.x * 30, 0, sp.z + sn.z * 30); gs.rotation.y = Math.atan2(-sn.x, -sn.z); scene.add(gs);
+    const gsi = Math.floor(samples * 0.12);
+    const sp = pts[gsi], sn = normals[gsi];
+    gs.position.set(sp.x + sn.x * 30, surf(gsi), sp.z + sn.z * 30); gs.rotation.y = Math.atan2(-sn.x, -sn.z); scene.add(gs);
 
     const pit = new THREE.Group();
     const pitBase = new THREE.Mesh(new THREE.BoxGeometry(48, 7, 10), new THREE.MeshStandardMaterial({ color: 0xe8eef5, roughness: 0.7 }));
@@ -200,8 +207,9 @@ function buildTrackMesh(scene, track) {
       const door = new THREE.Mesh(new THREE.BoxGeometry(5.5, 4.2, 0.3), new THREE.MeshStandardMaterial({ color: 0x1a2330 }));
       door.position.set((i - 2.5) * 7, 2.1, 5.1); pit.add(door);
     }
-    const sp2 = pts[Math.floor(samples * 0.02)], sn2 = normals[Math.floor(samples * 0.02)];
-    pit.position.set(sp2.x - sn2.x * 28, 0, sp2.z - sn2.z * 28);
+    const p2i = Math.floor(samples * 0.02);
+    const sp2 = pts[p2i], sn2 = normals[p2i];
+    pit.position.set(sp2.x - sn2.x * 28, surf(p2i), sp2.z - sn2.z * 28);
     pit.rotation.y = Math.atan2(-sn2.x, -sn2.z) + Math.PI; scene.add(pit);
 
     const tyreM = new THREE.MeshStandardMaterial({ color: 0x151515, roughness: 0.96 });

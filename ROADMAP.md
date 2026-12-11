@@ -1,6 +1,6 @@
 # APEX GT — Project Roadmap to a Browser GT7
 
-> **Status:** M0 (Stabilize & Instrument) — **complete on `arena/c7810d56-random-bs-go`**. Roadmap approved; M1 is next.
+> **Status:** M0 (Stabilize & Instrument) — **complete**. M1 (Real Track) — **in progress: Laguna Seca is in, with elevation.**
 > **Was (your report):** track reads as a circle, car won't move, camera awkward. That reset us to Phase 0.
 > **Target (your picks):** “as close to PS5 GT7 as browser can do” + “full game loop now” on desktop/keyboard.
 >
@@ -111,11 +111,19 @@ Three.js was loaded from a jsDelivr CDN, so the game died whenever the CDN was b
 ### M1 — Real Track (the “not a circle” milestone)
 *Goal: a circuit you can read like GT7.*
 
-- [ ] Import a real GT circuit as reference (Fuji Speedway centerline sampled to 600 pts → CatmullRom with tension 0.45, bank 4° on hairpin, elevation ±12 m).
-- [ ] Sector gates (3 sectors) + braking boards (150/100/50) + kerbs only on inside apexes + Armco with correct offset.
-- [ ] Collider that *slows* off-track (grass μ 0.42, gravel μ 0.33) instead of teleporting; wall ride scrubs speed + triggers `thud`.
+- [x] **WeatherTech Raceway Laguna Seca, 3.602 km, counter-clockwise, 11 turns.** Planform traced from the circuit map and fitted to the published length; tight corners relaxed to a drivable radius. (Fuji was the original pick; Laguna Seca has more character and a signal-corner elevation change.)
+- [x] **Elevation:** 55 m total, authored as eased reference points, applied to physics as gravity along the slope (a climb costs speed, the Corkscrew drop gives it back) and to the mesh, camera and car pitch.
+- [ ] Sector gates (3 sectors) + braking boards (150/100/50) + kerbs only on inside apexes + Armco with correct offset. *(kerbs and Armco exist and now follow the hill; boards are still at the old hairpin fractions.)*
+- [x] Collider that *slows* off-track (grass μ 0.42, gravel μ 0.33); wall ride scrubs speed + triggers `thud`. *Fixed in this pass — see below.*
 - [ ] Minimap with sector split + delta bar (“+0.42 / -0.12”).
-- **Exit criteria:** Lap distance accurate to within 2% of reference, you can identify T1/hairpin/S-curves from cockpit.
+- **Exit criteria:** Lap distance accurate to within 2% of reference ✅ (exactly 3602 m), you can identify T1/hairpin/S-curves from cockpit.
+
+**What the bigger track exposed.** Two bugs had been invisible on a sub-1 km loop and only appeared once the sample spacing grew:
+
+1. `nearest()` measured distance to the nearest *sample*, not to the centreline. At the old 0.98 m spacing the error hid; at 2.57 m a car **inside** the 12.2 m road measured 8.0 m off centre and the barrier pinned it at 0.3 m/s permanently. It now projects onto the real segments.
+2. The wall scrub multiplied speed by a flat `0.94` **per frame** — 0.94^120 ≈ 0.0006 per second, so anything that touched a wall stopped dead and could not drive out. It also made the response depend on the timestep. Now expressed per second.
+
+**Honest limitation.** The twelve published corner radii plus realistic straight lengths only sum to about 2.3 km, so length, corner sizes and radii cannot all be real at once. This is the blend: exact 3.602 km, real corner *proportions*, radii opened up (tightest 39.5 m against a real 10.7 m at T8) because this road model cannot hold a 10 m radius at racing speed.
 
 ### M2 — Tyres & Suspension You Feel
 *Goal: car rotates on weight, not on script.*

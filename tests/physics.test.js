@@ -205,16 +205,32 @@ test('the car can drive away after touching the barrier (no permanent pin)', () 
   // frame, cancelling speed as fast as the engine could add it.
   const trackCfg = JSON.parse(readFileSync(new URL('../src/config/track.json', import.meta.url), 'utf8'));
   const track = buildTrack(trackCfg);
-  const s = createCarState(track.pts[40].x, track.pts[40].z,
-    Math.atan2(-track.tangents[40].x, -track.tangents[40].z));
-  s.nearestIdx = 40;
-  const n = track.normals[40];
-  s.x += n.x * 9; s.z += n.z * 9;   // planted against the barrier
+  // Pick a sample on a genuinely straight piece, not just any index: dropping the car onto
+  // a corner exit measures the corner, not the wall response.
+  let idx = 0, bestK = Infinity;
+  for (let i = 0; i < track.samples - 60; i++) {
+    let k = 0;
+    for (let j = 0; j < 40; j++) k += track.curv[i + j];
+    if (k < bestK) { bestK = k; idx = i; }
+  }
+  const s = createCarState(track.pts[idx].x, track.pts[idx].z,
+    Math.atan2(-track.tangents[idx].x, -track.tangents[idx].z));
+  s.nearestIdx = idx;
+  const n = track.normals[idx];
+  // Scrape along the wall at racing speed rather than from a dead stop, so this measures
+  // the wall response and not the launch-control branch, which deliberately holds the
+  // engine at the 2800 rpm bite point below 2.5 m/s.
+  const startSpeed = 25;
+  s.vx = -Math.sin(s.heading) * startSpeed;
+  s.vz = -Math.cos(s.heading) * startSpeed;
+  s.x += n.x * (track.roadWidth / 2 + 2.2); s.z += n.z * (track.roadWidth / 2 + 2.2);
 
   for (let i = 0; i < 120 * 4; i++) {
     stepVehicle(s, { steer: 0, throttle: 1, brake: 0, handbrake: false }, DT, track, carCfg, tyreCfg);
   }
   const speed = Math.hypot(s.vx, s.vz);
+  // The regression is a PERMANENT pin (~0.1-0.3 m/s forever). A wall is owed a real scrub,
+  // so the bar is "still driving", not "unscathed".
   assert.ok(speed > 5, `car must accelerate away from the barrier (got ${speed.toFixed(1)} m/s)`);
 });
 
@@ -898,4 +914,35 @@ test('balance: grip is not bought by making the car slow to rotate', () => {
     assert.ok(bestG > 1.2, `${speed} m/s should pull real cornering load, got ${bestG.toFixed(2)} g`);
     assert.ok(bestYaw > 0.15, `${speed} m/s should still rotate, got ${bestYaw.toFixed(3)} rad/s`);
   }
+});
+
+test('elevation: a climb costs speed and a descent gives it back', () => {
+  // Slope gravity. Without it a 55 m profile is paint on flat ground: the car climbs the
+  // Corkscrew hill at exactly the speed it would on the level, which is the single most
+  // obvious way an elevation model can be fake.
+  const trackCfg = JSON.parse(readFileSync(new URL('../src/config/track.json', import.meta.url), 'utf8'));
+  const track = buildTrack(trackCfg);
+  const run = (frac, secs = 3) => {
+    const i = Math.round(frac * track.samples);
+    const s = createCarState(track.pts[i].x, track.pts[i].z,
+      Math.atan2(-track.tangents[i].x, -track.tangents[i].z));
+    s.nearestIdx = i;
+    const v0 = 30;
+    s.vx = -Math.sin(s.heading) * v0;
+    s.vz = -Math.cos(s.heading) * v0;
+    let tel = null;
+    for (let k = 0; k < 120 * secs; k++) {
+      tel = stepVehicle(s, { steer: 0, throttle: 0, brake: 0, handbrake: false }, DT, track, carCfg, tyreCfg);
+    }
+    return { speed: Math.hypot(s.vx, s.vz), grade: tel.grade, alt: tel.elevation };
+  };
+  const climb = run(0.60);   // climbing toward the Turn 8 crest
+  const descent = run(0.80); // down through the Corkscrew
+  assert.ok(climb.grade > 0.02, `0.60 lap should be uphill, grade ${(climb.grade * 100).toFixed(1)}%`);
+  assert.ok(descent.grade < -0.05, `0.80 lap should be steeply downhill, grade ${(descent.grade * 100).toFixed(1)}%`);
+  // Coasting: the climb must lose more speed than the descent does over the same time.
+  assert.ok(descent.speed > climb.speed,
+    `descending must be faster than climbing when coasting (${descent.speed.toFixed(1)} vs ${climb.speed.toFixed(1)} m/s)`);
+  // And the car's altitude must track the surface rather than staying at zero.
+  assert.ok(Math.abs(climb.alt) > 1, `car must have real altitude, got ${climb.alt.toFixed(2)} m`);
 });
