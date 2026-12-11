@@ -27,7 +27,8 @@
   "wheelRadius": 0.33,
   "finalDrive": 3.85,
   "drivetrainEff": 0.96,
-  "brakeBiasFront": 0.55,
+  "brakeBiasFront": 0.74,
+  "brakeBiasFront_note": "Actual fixed front fraction of hydraulic braking. 74% suits this front-heavy car and its 0.52 m CG under hard braking. This is not an offset added to a load-proportional adaptive split.",
   "brakeDemandG": 1.25,
   "mu": 1.42,
   "pacejka": {

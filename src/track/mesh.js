@@ -11,14 +11,21 @@ function buildTrackMesh(scene, track) {
   const elev = track.elev || null;
   const surf = (i) => (elev ? elev[i % elev.length] : 0);
 
-  function buildRibbon(halfW, y, mat, uvRepeat) {
+  function buildRibbon(halfW, y, mat, uvRepeat, innerW = null, splitCentre = false) {
     const pos = [], uv = [], idx = [];
-    for (let i = 0; i < samples; i++) {
-      const p = pts[i], n = normals[i], hy = surf(i) + y;
-      pos.push(p.x + n.x * halfW, hy, p.z + n.z * halfW, p.x - n.x * halfW, hy, p.z - n.z * halfW);
-      uv.push(0, i * uvRepeat, 1, i * uvRepeat);
-      const a = i * 2, b = ((i + 1) % samples) * 2;
-      idx.push(a, b, a + 1, b, b + 1, a + 1);
+    // Separate edge strips must not span underneath the asphalt. On graded bends
+    // differently sized, triangulated quads are not coplanar and poke through it.
+    const strips = innerW !== null ? [[halfW, innerW], [-innerW, -halfW]]
+      : splitCentre ? [[halfW, 0.08], [0.08, -0.08], [-0.08, -halfW]] : [[halfW, -halfW]];
+    for (const [left, right] of strips) {
+      const base = pos.length / 3;
+      for (let i = 0; i < samples; i++) {
+        const p = pts[i], n = normals[i], hy = surf(i) + y;
+        pos.push(p.x + n.x * left, hy, p.z + n.z * left, p.x + n.x * right, hy, p.z + n.z * right);
+        uv.push((halfW - left) / (2 * halfW), i * uvRepeat, (halfW - right) / (2 * halfW), i * uvRepeat);
+        const a = base + i * 2, b = base + ((i + 1) % samples) * 2;
+        idx.push(a, b, a + 1, b, b + 1, a + 1);
+      }
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
@@ -43,7 +50,7 @@ function buildTrackMesh(scene, track) {
     t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = 8; t.colorSpace = THREE.SRGBColorSpace;
     return t;
   }
-  buildRibbon(roadWidth / 2, 0.02, new THREE.MeshStandardMaterial({ map: makeAsphaltTex(), roughness: 0.92, metalness: 0.04 }), 0.14);
+  const asphalt = buildRibbon(roadWidth / 2, 0.02, new THREE.MeshStandardMaterial({ map: makeAsphaltTex(), roughness: 0.92, metalness: 0.04 }), 0.14, null, true);
 
   {
     const cv = document.createElement('canvas'); cv.width = 64; cv.height = 256;
@@ -54,9 +61,12 @@ function buildTrackMesh(scene, track) {
     tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.anisotropy = 4;
     const mat = new THREE.MeshStandardMaterial({ map: tex, transparent: true, roughness: 0.9, metalness: 0, depthWrite: false });
     mat.polygonOffset = true; mat.polygonOffsetFactor = -1;
-    buildRibbon(0.08, 0.035, mat, 0.28);
+    const centre = buildRibbon(0.08, 0.035, mat, 0.28);
+    centre.name = 'track-centre-line';
   }
-  buildRibbon(roadWidth / 2 + 1.2, 0.01, new THREE.MeshStandardMaterial({ color: 0x8a2a2a, roughness: 1 }), 0.02);
+  const shoulders = buildRibbon(roadWidth / 2 + 1.2, 0.02, new THREE.MeshStandardMaterial({ color: 0x8a2a2a, roughness: 1 }), 0.02, roadWidth / 2);
+  asphalt.name = 'track-asphalt';
+  shoulders.name = 'track-shoulders';
 
   // Kerbs on apexes only (curvature threshold)
   {
@@ -72,7 +82,9 @@ function buildTrackMesh(scene, track) {
       const side = cross > 0 ? 1 : -1;
       const k = new THREE.Mesh(kerbGeo, ((i / 3) | 0) % 2 ? red : wht);
       k.position.set(p.x + n.x * side * (roadWidth / 2 + 0.45), surf(i) + 0.06, p.z + n.z * side * (roadWidth / 2 + 0.45));
+      k.rotation.order = 'YXZ';
       k.rotation.y = Math.atan2(t.x, t.z);
+      k.rotation.x = -Math.atan(track.grade?.[i] ?? 0);
       k.rotation.z = side * 0.12;
       k.receiveShadow = true; scene.add(k);
     }
@@ -102,32 +114,33 @@ function buildTrackMesh(scene, track) {
   // Braking boards (100 / 50) before the hairpin
   {
     const boardGeo = new THREE.BoxGeometry(3.2, 1.8, 0.12);
-    const mk = (d, col, x, z, yaw) => {
+    const mk = (d, col, x, y, z, yaw) => {
       const m = new THREE.Mesh(boardGeo, new THREE.MeshStandardMaterial({ color: col, emissive: col, emissiveIntensity: 0.08 }));
-      m.position.set(x, 1.2, z); m.rotation.y = yaw; m.castShadow = true; scene.add(m);
+      m.name = `track-braking-board-${d}`;
+      m.position.set(x, y + 1.2, z); m.rotation.y = yaw; m.castShadow = true; scene.add(m);
       const cv = document.createElement('canvas'); cv.width = 256; cv.height = 128;
       const cx = cv.getContext('2d');
       cx.fillStyle = '#' + col.toString(16).padStart(6, '0'); cx.fillRect(0, 0, 256, 128);
       cx.fillStyle = '#111'; cx.font = 'bold 86px Orbitron'; cx.textAlign = 'center'; cx.fillText(String(d), 128, 94);
       const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
       const num = new THREE.Mesh(new THREE.PlaneGeometry(2.8, 1.4), new THREE.MeshBasicMaterial({ map: tex, transparent: true }));
-      num.position.set(x, 1.2, z + 0.07); num.rotation.y = yaw; scene.add(num);
+      num.position.set(x + Math.sin(yaw) * 0.07, y + 1.2, z + Math.cos(yaw) * 0.07); num.rotation.y = yaw; scene.add(num);
     };
     const idxA = Math.floor(samples * 0.52), idxB = Math.floor(samples * 0.545);
     const pa = pts[idxA], na = normals[idxA], ta = tangents[idxA];
     const pb = pts[idxB], nb = normals[idxB], tb = tangents[idxB];
-    mk(100, 0xff2d2d, pa.x + na.x * 9, pa.z + na.z * 9, Math.atan2(ta.x, ta.z));
-    mk(50, 0xffcc00, pb.x + nb.x * 9, pb.z + nb.z * 9, Math.atan2(tb.x, tb.z));
+    mk(100, 0xff2d2d, pa.x + na.x * 9, surf(idxA), pa.z + na.z * 9, Math.atan2(ta.x, ta.z));
+    mk(50, 0xffcc00, pb.x + nb.x * 9, surf(idxB), pb.z + nb.z * 9, Math.atan2(tb.x, tb.z));
   }
 
   // Start gantry + lights + chequered line
   {
-    const p = pts[0], t = tangents[0], n = normals[0];
+    const p = pts[0], t = tangents[0];
     const g = new THREE.Group();
     const poleMat = new THREE.MeshStandardMaterial({ color: 0x252a30, roughness: 0.55, metalness: 0.5 });
     for (const s of [-1, 1]) {
       const pole = new THREE.Mesh(new THREE.BoxGeometry(0.46, 7.2, 0.46), poleMat);
-      pole.position.set(n.x * s * (roadWidth / 2 + 1.1), 3.6, n.z * s * (roadWidth / 2 + 1.1));
+      pole.position.set(s * (roadWidth / 2 + 1.1), 3.6, 0);
       pole.castShadow = true; g.add(pole);
     }
     const beam = new THREE.Mesh(new THREE.BoxGeometry(roadWidth + 2.6, 1.0, 0.62), poleMat);
@@ -141,16 +154,24 @@ function buildTrackMesh(scene, track) {
       l.position.set((i - 2) * 1.1, 6.1, 0.2); g.add(l);
     }
     g.position.set(p.x, surf(0), p.z); g.rotation.y = Math.atan2(t.x, t.z); scene.add(g);
-    const line = new THREE.Mesh(new THREE.PlaneGeometry(roadWidth, 0.9), new THREE.MeshBasicMaterial({ color: 0xffffff }));
-    line.rotation.x = -Math.PI / 2; line.rotation.z = -Math.atan2(t.x, t.z) + Math.PI / 2;
-    line.position.set(p.x, surf(0) + 0.04, p.z); scene.add(line);
+    const markings = new THREE.Group();
+    markings.name = 'track-start-line';
+    const next = 1;
+    const rise = surf(next) - surf(0);
+    const forward = new THREE.Vector3(pts[next].x - p.x, rise, pts[next].z - p.z).normalize();
+    const across = new THREE.Vector3(forward.z, 0, -forward.x).normalize();
+    const up = new THREE.Vector3().crossVectors(forward, across).normalize();
+    markings.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(across, up, forward));
+    // A metre of chequers following the first segment, rather than a horizontal
+    // plane buried in the uphill half of the road.
+    markings.position.set(p.x, surf(0) + 0.05, p.z);
     for (let i = 0; i < 12; i++) {
       const sq = new THREE.Mesh(new THREE.PlaneGeometry(roadWidth / 12, 0.9), new THREE.MeshBasicMaterial({ color: i % 2 ? 0xffffff : 0x111111 }));
-      sq.rotation.x = -Math.PI / 2; sq.rotation.z = -Math.atan2(t.x, t.z) + Math.PI / 2;
-      const off = (i - 5.5) * (roadWidth / 12);
-      sq.position.set(p.x + n.x * off, surf(0) + 0.045, p.z + n.z * off);
-      scene.add(sq);
+      sq.rotation.x = -Math.PI / 2;
+      sq.position.set((i - 5.5) * (roadWidth / 12), 0, 0.45);
+      markings.add(sq);
     }
+    scene.add(markings);
   }
 
   // Scenery
@@ -218,7 +239,7 @@ function buildTrackMesh(scene, track) {
       const p = pts[idx], n = normals[idx];
       for (const s of [-1, 1]) for (let j = 0; j < 4; j++) for (let h = 0; h < 3; h++) {
         const ty = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.62, 0.42, 14), tyreM);
-        ty.position.set(p.x + n.x * s * (roadWidth / 2 + 1.7 + (j % 2 ? 0.4 : -0.4)), 0.21 + h * 0.42, p.z + n.z * s * (roadWidth / 2 + 1.7));
+        ty.position.set(p.x + n.x * s * (roadWidth / 2 + 1.7 + (j % 2 ? 0.4 : -0.4)), surf(idx) + 0.21 + h * 0.42, p.z + n.z * s * (roadWidth / 2 + 1.7));
         ty.castShadow = true; scene.add(ty);
       }
     }
@@ -228,7 +249,7 @@ function buildTrackMesh(scene, track) {
   const debugGroup = new THREE.Group();
   debugGroup.visible = false;
   {
-    const ctrlPos = ctrl.map(p => new THREE.Vector3(p.x, 1.2, p.z));
+    const ctrlPos = ctrl.map(p => new THREE.Vector3(p.x, track.nearestFull(p.x, p.z).elevation + 1.2, p.z));
     const loopGeo = new THREE.BufferGeometry().setFromPoints([...ctrlPos, ctrlPos[0]]);
     debugGroup.add(new THREE.Line(loopGeo, new THREE.LineBasicMaterial({ color: 0xffd400 })));
     const dotGeo = new THREE.SphereGeometry(1.1, 10, 10);
@@ -237,7 +258,7 @@ function buildTrackMesh(scene, track) {
 
     const nPos = [];
     for (let i = 0; i < samples; i += 15) {
-      nPos.push(pts[i].x, 0.4, pts[i].z, pts[i].x + normals[i].x * 6, 0.4, pts[i].z + normals[i].z * 6);
+      nPos.push(pts[i].x, surf(i) + 0.4, pts[i].z, pts[i].x + normals[i].x * 6, surf(i) + 0.4, pts[i].z + normals[i].z * 6);
     }
     const nGeo = new THREE.BufferGeometry();
     nGeo.setAttribute('position', new THREE.Float32BufferAttribute(nPos, 3));
@@ -246,7 +267,7 @@ function buildTrackMesh(scene, track) {
     let cMax = 0; for (const c of curv) cMax = Math.max(cMax, c);
     const hPos = [], hCol = [];
     for (let i = 0; i < samples; i += 3) {
-      hPos.push(pts[i].x, 0.5, pts[i].z);
+      hPos.push(pts[i].x, surf(i) + 0.5, pts[i].z);
       const f = cMax > 0 ? curv[i] / cMax : 0;
       hCol.push(f, 1 - f, 0.15); // green (straight) -> red (hairpin)
     }
