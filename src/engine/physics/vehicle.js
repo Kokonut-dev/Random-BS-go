@@ -24,6 +24,8 @@ function createCarState(x = 0, z = 0, heading = 0) {
     // block in stepVehicle: a pneumatic tyre needs to roll a characteristic DISTANCE
     // before its force reaches the steady-state value for the slip angle it now sees.
     FyFRelaxed: 0, FyRRelaxed: 0,
+    brakeFrontUse: 0, brakeRearUse: 0, brakeFrontForce: 0, brakeRearForce: 0,
+    brakeWasDown: false, reverseDrive: false,
   };
 }
 
@@ -256,14 +258,17 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   } else if (state.gear > 0) {
     const wheelTorque = trq * throttlePow * gearRatio * carCfg.finalDrive * carCfg.drivetrainEff * state.clutchEngagement;
     engineForce = wheelTorque / carCfg.wheelRadius;
-    if (input.throttle < 0.05 && Math.abs(vf) > 1) {
+    if (input.throttle < 0.05 && vf > 1) {
       engineForce += -(250 + state.rpm * 0.04) * gearRatio * 0.18; // engine braking
     }
   }
-  // Reverse: brake at standstill with no throttle (launch hold takes precedence).
-  if (!launchHold && state.gear === 1 && vf < 0.5 && input.brake > 0 && input.throttle < 0.05 && Math.abs(vf) < 0.5) {
-    engineForce = -input.brake * 4200;
-  }
+  // S doubles as reverse, but only a NEW press at rest can select it. Keeping
+  // the pedal held through a stop must hold the car, not drive it backwards.
+  if (input.throttle > 0.05 || input.brake <= 0) state.reverseDrive = false;
+  if (!launchHold && input.brake > 0 && !state.brakeWasDown &&
+      input.throttle < 0.05 && speedAbs < 0.001) state.reverseDrive = true;
+  state.brakeWasDown = input.brake > 0;
+  if (state.reverseDrive) engineForce = -input.brake * 4200;
 
   // --- Aero ---
   const v2 = vf * vf;
@@ -271,187 +276,110 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   const downforce = 0.5 * carCfg.rho * carCfg.liftClA * v2;
   const downF = downforce * 0.38, downR = downforce * 0.62;
 
-  // --- Brakes ---
-  //
-  // The pedal asks for a DECELERATION FRACTION of tyre capacity, not a fixed newton value.
-  //
-  // The old code was `input.brake * 9800`, and 9800 N on a 1480 kg car is 6.6 m/s2 = 0.68 g.
-  // The tyres offer 1.42 g. So the brake pedal capped the car at barely half its braking
-  // grip no matter how hard you stood on it, and the measured peak was 0.71 g -- the pedal
-  // limit, not a tyre limit. The car is a GT3; its brakes are limited by the tyres, not by
-  // the calipers.
-  //
-  // Expressed as a fraction of grip it also becomes speed- and compound-independent for
-  // free: the same pedal pressure decelerates at the same g at any speed and with any
-  // compound, which is how a real braking system behaves.
-  //
-  // `brakeForce` here is the REQUESTED deceleration force at full pedal. It is clamped
-  // against the tyres below, once the wheel loads for this step are known.
-  // These two are the whole brake setup, and both live in car.json so the car can be
-  // changed without touching physics.
-  //
-  //   brakeDemandG    hydraulic pressure as a lateral-g figure: what the pedal asks for.
-  //                   Slightly below the tyre's mu on purpose, so a straight-line stop
-  //                   does not sit on the saturation edge and a light pedal is linear.
-  //   brakeBiasFront  front share after the load-proportional split (see below).
-  const brakeBiasFront = carCfg.brakeBiasFront ?? 0.55;
-  const brakeDemandG = carCfg.brakeDemandG ?? 1.25;
-  let brakeForce = 0;
-  if (input.brake > 0 && !(state.gear === 1 && vf < 0)) {
-    brakeForce = input.brake * brakeDemandG * carCfg.mass * carCfg.g;
-  }
+  // Sample the current surface BEFORE computing any tyre forces. Using last
+  // frame's offTrack flag gave a frame of dry-track brakes when entering the grass.
+  let near = null, onTrackDist = 0;
+  if (track) {
+    near = track.nearest(state.x, state.z, state.nearestIdx);
+    state.nearestIdx = near.idx;
+    onTrackDist = near.dist;
+    state.offTrack = near.dist > track.roadWidth / 2 + 0.35;
+  } else state.offTrack = false;
+  const compoundMu = state.offTrack ? offMu : mu;
 
-  // --- Loads + weight transfer ---
-  //
-  // Loads are now computed PER WHEEL. The lumped "front axle load" the old model used
-  // cannot represent the thing that actually sets handling balance: lateral load
-  // transfer split between the axles by ROLL STIFFNESS. A tyre's mu falls as its load
-  // rises, so the axle that carries more of the lateral transfer loses more total grip.
-  // Front roll stiffness distribution above ~50% therefore means understeer at the
-  // limit; below it means the rear lets go first. Without this the car had no balance
-  // to tune and could only be made to understeer or oversteer by accident.
-  //
-  //   total lateral transfer  dW = m * a_y * h / track        (fixed by physics)
-  //   front share             = rollStiffnessFront
-  //   longitudinal transfer   dWl = m * a_x * h / wheelbase   (drive/brake, front<->rear)
-  //
-  // The lateral acceleration used here is the previous step's, since the transfer that
-  // this step's forces produce cannot be known until they are computed. One step of lag
-  // at 120 Hz is not observable, and it keeps the whole thing explicit rather than
-  // iterating a force/load loop inside a single step.
+  // --- Brakes and per-wheel loads ---
+  // Hydraulic demand is fixed pressure, not a fraction of whatever grip happens
+  // to be available. Bias is the actual front fraction, not a hidden adaptive ABS
+  // distribution. Each axle is independently limited by its current tyre capacity.
+  const brakeBiasFront = clamp(carCfg.brakeBiasFront ?? 0.74, 0, 1);
+  const brakePedal = state.reverseDrive ? 0 : clamp(input.brake, 0, 1);
+  const brakeForce = brakePedal * (carCfg.brakeDemandG ?? 1.25) * carCfg.mass * carCfg.g;
   const frontLoad0 = carCfg.mass * carCfg.g * carCfg.frontWeightRatio;
   const rearLoad0 = carCfg.mass * carCfg.g * (1 - carCfg.frontWeightRatio);
-
-  // Solve the brake load/force balance before committing to a brake force.
-  //
-  // Braking is a loop, and it has to be solved rather than stepped: more brake force means
-  // more load transfer, which unloads the rear, which lowers the rear's capacity, which
-  // lowers how much force the rear can give. Computing those in sequence leaves one of them
-  // wrong -- the rear ended up asked for 265% of its capacity while the front sat at 80%,
-  // so the car stopped at 1.4 g with the rear locked instead of the 1.58 g four working
-  // tyres would give.
-  //
-  // The fixed point is found by bisection on the deceleration: for a candidate `a`, the
-  // loads follow from `m*a*h/L`, the capacities follow from the loads, and the force those
-  // axles can deliver is known. The consistent `a` is where that force equals `m*a`.
-  // 6 halvings is ~1.5% on the answer and costs nothing.
-  let brakeDeployed = 0;
-  if (brakeForce > 0) {
-    const hOverL = carCfg.cgHeight / carCfg.wheelbase;
-    // Use the compound's mu, not the per-wheel load-sensitive mu: those depend on the
-    // wheel loads this very solve is trying to find. Load sensitivity is a second-order
-    // correction to a first-order balance, and including it here would make the solve
-    // circular; it is still applied in full on the lateral path below.
-    const compoundBrakeMu = mu * 0.98;
-    const muFavg = compoundBrakeMu;
-    const muRavg = compoundBrakeMu;
-    // `a` is a positive DECELERATION magnitude. Braking moves load onto the front, so the
-    // front gains the shift and the rear loses it. (Writing this the other way round makes
-    // the solve report more capacity than the tyres have, because it unloads the axle it is
-    // about to ask for force from.)
-    const forceAt = (a) => {
-      const shift = carCfg.mass * a * hOverL;
-      const fzF = Math.max(0, frontLoad0 + shift) + downF;
-      const fzR = Math.max(0, rearLoad0 - shift) + downR;
-      return { cap: fzF * muFavg + fzR * muRavg, fzF, fzR };
-    };
-    const need = brakeForce + drag;             // deceleration force we want to produce
-    let lo = 0, hi = Math.max(4 * carCfg.g, need / carCfg.mass * 2);
-    for (let it = 0; it < 40; it++) {
-      const mid = (lo + hi) / 2;
-      if (forceAt(mid).cap < carCfg.mass * mid) hi = mid; else lo = mid;
-    }
-    const solved = lo;
-    const bal = forceAt(solved);
-    // The proportional split is applied to what the tyres can hold at THAT load state.
-    const proportional = (bal.fzF * muFavg + bal.fzR * muRavg) > 1e-6
-      ? (bal.fzF * muFavg) / (bal.fzF * muFavg + bal.fzR * muRavg) : 0.5;
-    const frontShare = Math.max(0.05, Math.min(0.95, proportional + (brakeBiasFront - 0.5)));
-    const frontCap = bal.fzF * muFavg * 0.98;
-    const rearCap = bal.fzR * muRavg * 0.98;
-    // `solved` is the deceleration the tyres can sustain at this load state, so the force
-    // they can deliver is m*solved. Pedal demand lives in [0,1], so the pedal scales that
-    // capacity; it can never exceed it, which is the whole point.
-    const deliverable = carCfg.mass * solved;
-    const demandForce = Math.min(brakeForce, deliverable);
-    const frontWant = demandForce * frontShare;
-    const rearWant = demandForce * (1 - frontShare);
-    brakeDeployed = Math.min(frontWant, frontCap) + Math.min(rearWant, rearCap);
-    state.brakeFrontUse = frontCap > 0 ? frontWant / frontCap : 0;
-    state.brakeRearUse = rearCap > 0 ? rearWant / rearCap : 0;
-    state.brakeFrontShare = frontShare;
-    state.brakeSaturated = (frontWant > frontCap) || (rearWant > rearCap);
-    state.brakeSolvedG = solved / carCfg.g;
-  }
-
-  let netLong = engineForce - drag - (input.brake > 0 ? brakeDeployed * Math.sign(vf || 1) : 0);
-  // Longitudinal load transfer.
-  //
-  //     dW = m * a_x * h / L        (front axle gains, rear loses)
-  //
-  // `netLong` already IS the deceleration force the brakes deliver, so dividing it by mass
-  // gives a_x directly and the transfer follows. Do not add the transfer momentum again on
-  // top: an earlier attempt to make this "physical" by treating the shifted mass as also
-  // contributing inertia double-counted it, and the front axle claimed 12.94 kN where the
-  // geometry allows 12.02 kN at that deceleration. The axle then sat permanently above its
-  // own capacity and the brake solve could never converge on a realistic force.
-  const longAccelEst = netLong / carCfg.mass;
-  const transferLong = carCfg.mass * longAccelEst * carCfg.cgHeight / carCfg.wheelbase;
-  state.longAccel = longAccelEst;
-
+  const loadSens = carCfg.loadSensitivity ?? 0.15;
+  const staticCornerF = frontLoad0 / 2, staticCornerR = rearLoad0 / 2;
+  const sensOf = (Fz, Fz0) => Math.pow(Math.max(Fz, 60) / Fz0, -loadSens);
   const rollFront = carCfg.rollStiffnessFront ?? 0.55;
-  const trackHalf = carCfg.trackWidth / 2;
-  // Lateral transfer total, then split front/rear by roll stiffness distribution.
-  // SIGNED, deliberately. Taking the magnitude here makes the transfer land on the same
-  // side of the car whichever way it is turning, so a left-hand corner loads the left
-  // wheels exactly like a right-hand one. Axle totals do not notice (the two wheels swap
-  // loads and the sum is unchanged) and neither does total grip, so left/right symmetry
-  // tests still pass -- the only visible symptom is that the car body leans the wrong way
-  // in half the corners.
-  const transferLatTotal = carCfg.mass * state.latAccel * carCfg.cgHeight / carCfg.trackWidth;
-  const transferLatF = transferLatTotal * rollFront;
-  const transferLatR = transferLatTotal * (1 - rollFront);
-  // Sprung mass responds to transfer through the springs, so it takes a moment; the
-  // geometric part is immediate. Rate-limiting the load change is what stops a
-  // keyboard's instant full-lock from producing an instant full lateral transfer and
-  // a grip snap. tau = loadTransferTau (seconds).
-  const ltTau = carCfg.loadTransferTau ?? 0.06;
-  const ltAlpha = Math.min(1, dt / Math.max(1e-4, ltTau));
-
-  // Static diagonal split (cross-weight). 0 = perfectly even.
+  const lateralTransfer = carCfg.mass * state.latAccel * carCfg.cgHeight / carCfg.trackWidth;
   const diag = (carCfg.crossWeight ?? 0) * 0.5;
-  // Lateral transfer goes to the OUTSIDE wheels, i.e. AWAY from the direction the car is
-  // accelerating toward. latAccel is measured along +rightAxis (positive = rightward), so
-  // a right-hand corner (latAccel > 0) loads the LEFT wheels: FL and RL gain, FR and RR
-  // lose. Getting this backwards is not subtle once you look at it -- the car leans onto
-  // its inside wheels -- but it is invisible in any telemetry that reports axle totals,
-  // because the two wheels of an axle swap loads and the sum is unchanged.
-  // SIGN: `transferLong` is m*a_x*h/L with a_x the ACCELERATION, i.e. NEGATIVE under
-  // braking. So `-transferLong/2` on the front wheels is correct for braking (a negative
-  // number sub tracted adds load) and correct for acceleration (positive transferLong
-  // subtracts front load). Getting this backwards would load the front under acceleration
-  // and the rear under braking, which looks like a car that pitches the wrong way.
-  const targetFL = Math.max(0, frontLoad0 / 2 - transferLong / 2 + transferLatF / 2 + downF / 2 + frontLoad0 * diag);
-  const targetFR = Math.max(0, frontLoad0 / 2 - transferLong / 2 - transferLatF / 2 + downF / 2 - frontLoad0 * diag);
-  const targetRL = Math.max(0, rearLoad0 / 2 + transferLong / 2 + transferLatR / 2 + downR / 2 - rearLoad0 * diag);
-  const targetRR = Math.max(0, rearLoad0 / 2 + transferLong / 2 - transferLatR / 2 + downR / 2 + rearLoad0 * diag);
   const wl = state.wheelLoads;
-  if (wl[0] === 0 && wl[1] === 0) { wl[0]=targetFL; wl[1]=targetFR; wl[2]=targetRL; wl[3]=targetRR; }
-  else {
-    wl[0] += (targetFL - wl[0]) * ltAlpha;
-    wl[1] += (targetFR - wl[1]) * ltAlpha;
-    wl[2] += (targetRL - wl[2]) * ltAlpha;
-    wl[3] += (targetRR - wl[3]) * ltAlpha;
+  const freshLoads = wl.every(load => load === 0);
+  const ltAlpha = freshLoads ? 1 : Math.min(1, dt / Math.max(1e-4, carCfg.loadTransferTau ?? 0.06));
+  const splitAxle = (total, difference) => {
+    const left = clamp((total + difference) / 2, 0, total);
+    return [left, total - left]; // conserve normal load even when an inside wheel lifts
+  };
+  const loadsAt = (force) => {
+    const transfer = force * carCfg.cgHeight / carCfg.wheelbase;
+    const totalLoad = frontLoad0 + rearLoad0 + downforce;
+    const front = clamp(frontLoad0 + downF - transfer, 0, totalLoad);
+    const targets = [
+      ...splitAxle(front, lateralTransfer * rollFront + 2 * frontLoad0 * diag),
+      ...splitAxle(totalLoad - front, lateralTransfer * (1 - rollFront) - 2 * rearLoad0 * diag),
+    ];
+    return targets.map((v, i) => freshLoads ? v : wl[i] + (v - wl[i]) * ltAlpha);
+  };
+  const capacity = (loads, start, nominal) => compoundMu * 0.98 * (
+    loads[start] * sensOf(loads[start], nominal) + loads[start + 1] * sensOf(loads[start + 1], nominal));
+  const gradeAlongCar = near ? clamp(near.grade ?? 0, -0.22, 0.22) * (near.t.x * fwdX + near.t.z * fwdZ) : 0;
+  const gravityForce = -carCfg.mass * carCfg.g * gradeAlongCar;
+  const brakeDirection = Math.sign(vf) || Math.sign(engineForce + gravityForce) || 1;
+  const forceAt = (force) => {
+    const loads = loadsAt(force);
+    const frontCap = capacity(loads, 0, staticCornerF);
+    const rearCap = capacity(loads, 2, staticCornerR);
+    let drive = engineForce;
+    // Preserve the existing RWD traction-control calibration.
+    const maxRearLong = Math.max(1200, loads[2] + loads[3]) * mu * 0.98;
+    if (drive > maxRearLong) drive = maxRearLong * 0.92;
+    // Engine braking spends rear grip too. Combine it with the hydraulic rear
+    // demand BEFORE limiting, so it cannot sit outside the friction circle.
+    const frontWant = brakeForce * brakeBiasFront;
+    const rearWant = brakeForce * (1 - brakeBiasFront);
+    let frontBrake = Math.min(frontWant, frontCap);
+    let rearLong = Math.max(-rearCap, drive * brakeDirection - rearWant);
+    let net = brakeDirection * (rearLong - frontBrake) - drag + gravityForce;
+    // Static friction / finite-step stopping: pressure sets a MAXIMUM force.
+    // Near zero speed deploy only the reaction required to stop or hold, rather
+    // than integrating full brake pressure through zero as reverse thrust.
+    if (brakePedal > 0 && !state.reverseDrive) {
+      const stopForce = -vf * carCfg.mass / dt;
+      const rearDrive = Math.max(0, rearLong);
+      const rearBraking = Math.max(0, -rearLong);
+      const available = frontBrake + rearBraking;
+      const required = rearDrive - brakeDirection * (stopForce + drag - gravityForce);
+      if (required >= 0 && required <= available) {
+        const scale = available > 0 ? required / available : 0;
+        frontBrake *= scale;
+        rearLong = rearDrive - rearBraking * scale;
+        net = stopForce;
+      }
+    }
+    return { loads, frontCap, rearCap, frontBrake, rearLong,
+      saturated: frontWant > frontCap || rearWant - drive * brakeDirection > rearCap,
+      net: launchHold ? 0 : net };
+  };
+  // Solve force = forceAt(force) using the SAME transient, load-sensitive wheel
+  // loads consumed by the lateral tyres. The old solve used maximum-stop loads
+  // even for a light pedal, then a separate load calculation contradicted it.
+  const bound = Math.abs(engineForce) + brakeForce + Math.abs(drag) + Math.abs(gravityForce) + 1;
+  let lo = -bound, hi = bound;
+  for (let i = 0; i < 32; i++) {
+    const mid = (lo + hi) / 2;
+    if (forceAt(mid).net > mid) lo = mid; else hi = mid;
   }
+  const braking = forceAt((lo + hi) / 2);
+  for (let i = 0; i < 4; i++) wl[i] = braking.loads[i];
+  const netLong = braking.net;
   const frontLoad = Math.max(1200, wl[0] + wl[1]);
   const rearLoad = Math.max(1200, wl[2] + wl[3]);
-
-  // Traction cap (RWD rear axle) — deterministic factor (was 0.88 + Math.random()*0.04).
-  const maxRearLong = rearLoad * mu * 0.98;
-  if (engineForce > maxRearLong) engineForce = maxRearLong * 0.92;
-
-  netLong = engineForce - drag - (input.brake > 0 ? brakeForce * Math.sign(vf || 1) : 0);
-  if (launchHold) netLong = 0; // brake holds the car at the bite point
+  state.brakeFrontForce = braking.frontBrake;
+  state.brakeRearForce = Math.max(0, -braking.rearLong);
+  state.brakeFrontUse = braking.frontCap > 0 ? state.brakeFrontForce / braking.frontCap : 0;
+  state.brakeRearUse = braking.rearCap > 0 ? state.brakeRearForce / braking.rearCap : 0;
+  state.brakeFrontShare = brakeBiasFront;
+  state.brakeSaturated = braking.saturated;
+  state.longAccel = netLong / carCfg.mass;
 
   // --- Lateral (bicycle, two axles) ---
   const cgToFront = carCfg.wheelbase * (1 - carCfg.frontWeightRatio);
@@ -503,43 +431,11 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
     alphaR = 0;
   }
 
-  // --- Track proximity / grip ---
-  let near = null, onTrackDist = 0;
-  if (track) {
-    near = track.nearest(state.x, state.z, state.nearestIdx);
-    state.nearestIdx = near.idx;
-    onTrackDist = near.dist;
-    state.offTrack = near.dist > track.roadWidth / 2 + 0.35;
-  }
-  // Compound grip must reach the *lateral* path too: this was hard-coded to 1.0, so
-  // Soft/Medium/Hard all cornered at the same ~1.0 g while only longitudinal
-  // traction changed. mu is the compound's peak-friction scale.
-  const compoundMu = state.offTrack ? offMu : mu;
-  // Tyre load sensitivity, now applied PER WHEEL.
-  //
-  // A tyre's coefficient of friction falls as the vertical load rises. That single fact
-  // is what makes lateral load transfer cost grip, and therefore what makes roll
-  // stiffness distribution set the balance. Modelling it on a lumped axle load (as this
-  // used to) cannot work: the two wheels of an axle share the same mu, so moving load
-  // from the inside wheel to the outside one is grip-neutral and balance never changes.
-  //
-  // Fy_i = mu_i * Fz_i * curve(alpha),  mu_i = mu0 * (Fz_i/Fz_static_i)^(-n)
-  //
-  // with n = loadSensitivity. Fz_static_i is that wheel's static load, so mu equals the
-  // compound mu at nominal load. Exponents above 1 are correct: measured peak friction
-  // falls roughly 10-20% for a doubling of load, i.e. n ~ 0.1-0.3. `loadSensitivity`
-  // is that exponent.
-  const loadSens = carCfg.loadSensitivity ?? 0.15;
-  const staticCornerF = (carCfg.mass * carCfg.g * carCfg.frontWeightRatio) / 2;
-  const staticCornerR = (carCfg.mass * carCfg.g * (1 - carCfg.frontWeightRatio)) / 2;
-  const sensOf = (Fz, Fz0) => Math.pow(Math.max(Fz, 60) / Fz0, -loadSens);
-
   const muFL = compoundMu * sensOf(wl[0], staticCornerF);
   const muFR = compoundMu * sensOf(wl[1], staticCornerF);
   const muRL = compoundMu * sensOf(wl[2], staticCornerR);
   const muRR = compoundMu * sensOf(wl[3], staticCornerR);
 
-  netLong = engineForce - drag - (input.brake > 0 ? brakeDeployed * Math.sign(vf || 1) : 0);
   // Per-wheel lateral force from that wheel's own load and mu; the axle force is the
   // sum of its two wheels. Because each wheel now carries its own mu, the loaded
   // outside wheel produces less force per newton than the unloaded inside one, and the
@@ -551,35 +447,14 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   // cornered at 0.96 g with every tyre at its peak coefficient, because the force was
   // Fz*coef with no mu in it at all.
   const fyWheel = (alpha, Fz, wheelMu) => pacejkaFy(alpha, Fz, wheelMu, pacejka);
-  let muFront = compoundMu;
-  let muRear = compoundMu;
   let FyF = fyWheel(alphaF, wl[0], muFL) + fyWheel(alphaF, wl[1], muFR);
   let FyR = fyWheel(alphaR, wl[2], muRL) + fyWheel(alphaR, wl[3], muRR);
 
-  // --- Friction circle: the brake spends the same grip the corner needs ---
-  //
-  // A tyre has ONE budget of force, not one for each axis. The lateral Pacejka above
-  // quotes the force available when the tyre is doing nothing longitudinally, so applying
-  // braking force on top of it double-spends: measured together, this car pulled 1.54 g
-  // of braking AND 1.49 g of cornering at the same instant, a combined 2.14 g from a
-  // 1.42 g tyre. Braking felt enormous and free, and over-braking into a corner cost
-  // nothing at all.
-  //
-  // The standard form is the friction ellipse. With Fx already committed, the lateral
-  // capacity left is Fy = Fy_max * sqrt(1 - (Fx/Fx_max)^2). `brakeFrontUse` and
-  // `brakeRearUse` are exactly Fx/Fx_max per axle, computed above, so they can be used
-  // directly as the ellipse's longitudinal axis.
-  //
-  // This is what punishes a driver who brakes at the limit while turning: at 94% of
-  // longitudinal capacity the axle keeps only 34% of its lateral grip, so the nose goes
-  // straight. Braking in a straight line is unaffected (no lateral demand to steal from).
-  const combinedScale = (use) => {
-    const u = Math.min(1, Math.max(0, use || 0));
-    return Math.sqrt(1 - u * u);
-  };
+  // Scale the steady-state lateral forces by the remaining longitudinal budget.
+  // A second hard clamp after relaxation/recovery prevents transient overspend.
+  const combinedScale = use => Math.sqrt(Math.max(0, 1 - use * use));
   FyF *= combinedScale(state.brakeFrontUse);
   FyR *= combinedScale(state.brakeRearUse);
-
   if (input.handbrake) { FyR *= 0.30; if (vf > 5) alphaR += 0.18; }
 
   // --- Tyre relaxation length (transient force build-up) ---
@@ -722,6 +597,13 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
     yawMoment = cgToFront * FyFTotal - cgToRear * FyRTotal;
   }
 
+  const frontLatCap = (muFL * wl[0] + muFR * wl[1]) * Math.sqrt(Math.max(0, 1 - state.brakeFrontUse ** 2));
+  const rearLatCap = (muRL * wl[2] + muRR * wl[3]) * Math.sqrt(Math.max(0, 1 - state.brakeRearUse ** 2));
+  FyFTotal = clamp(FyFTotal, -frontLatCap, frontLatCap);
+  FyRTotal = clamp(FyRTotal, -rearLatCap, rearLatCap);
+  latForceTotal = -(FyFTotal + FyRTotal);
+  yawMoment = cgToFront * FyFTotal - cgToRear * FyRTotal;
+
   // There is deliberately NO damping moment on the yaw axis.
   //
   // Three separate attempts were measured and all of them biased the balance, because a
@@ -770,20 +652,7 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   // Steering also could not fix it, which is why every previous attempt (more lock,
   // different tyre curves, yaw dampers) failed: the front tyre simply hit its peak
   // trying to fight a demand that was twice what physics requires.
-  // Gravity along the track surface. On a climb the car loses speed, on a descent it
-  // gains -- this is most of what makes the Corkscrew feel like the Corkscrew, and without
-  // it a 55 m elevation profile is decoration painted on flat ground.
-  //
-  // gradeFwd is the tangent component of the gradient, already signed along the direction
-  // of travel. Small-angle: the along-surface component is g * grade, and the normal
-  // component (g * grade^2) is negligible below ~20% grade, so the tyres keep their full
-  // load. Anything steeper than a ramp is clamped, because the tyres do not unload in this
-  // model and an unbounded term would quietly become free speed.
-  if (near && typeof near.grade === 'number') {
-    const g = carCfg.gravity ?? 9.81;
-    const gradeFwd = Math.max(-0.22, Math.min(0.22, near.grade));
-    netLong -= carCfg.mass * g * gradeFwd;
-  }
+  state.longAccel = netLong / carCfg.mass;
   vf += (netLong / carCfg.mass) * dt;
   vl += (latForceTotal / carCfg.mass) * dt;
 
@@ -864,7 +733,7 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   }
 
   return {
-    vf, vl, alphaF, alphaR, FyF, FyR, frontLoad, rearLoad,
+    vf, vl, alphaF, alphaR, FyF: FyFTotal, FyR: FyRTotal, frontLoad, rearLoad,
     wheelLoads: state.wheelLoads,
     latAccel: state.latAccel, longAccel: state.longAccel,
     onTrackDist, side: near ? near.side : 0, idx: near ? near.idx : 0,

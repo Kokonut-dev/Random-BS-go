@@ -81,9 +81,11 @@ function createScene(groundYIn, canvas) {
     const groundY = Number.isFinite(groundYIn) ? groundYIn : -0.06;
     const g = new THREE.Mesh(new THREE.PlaneGeometry(1500, 1500),
       new THREE.MeshStandardMaterial({ color: 0x4c7d3d, roughness: 1, metalness: 0 }));
+    g.name = 'ground-base';
     g.rotation.x = -Math.PI / 2; g.position.y = groundY; g.receiveShadow = true; scene.add(g);
     const g2 = new THREE.Mesh(new THREE.PlaneGeometry(1500, 1500),
       new THREE.MeshStandardMaterial({ color: 0x5a8a4a, roughness: 1, metalness: 0, transparent: true, opacity: 0.28 }));
+    g2.name = 'ground-overlay';
     g2.rotation.x = -Math.PI / 2; g2.position.y = groundY + 0.04; scene.add(g2);
   }
 

@@ -1012,11 +1012,17 @@ test('brakes: over-braking mid-corner steals lateral grip (friction circle)', ()
     const frames = [];
     for (let i = 0; i < 120; i++) {
       stepVehicle(s, { steer: 0.35, throttle: 0, brake, handbrake: false }, DT, null, carCfg, tyreCfg);
-      frames.push({ lat: Math.abs(s.latAccel) / carCfg.g, long: Math.abs(s.longAccel) / carCfg.g });
+      // Aero drag is not tyre force, and downforce raises the available tyre
+      // budget. Compare actual tyre forces against the loaded tyre capacities.
+      const nominal = [carCfg.frontWeightRatio, carCfg.frontWeightRatio, 1 - carCfg.frontWeightRatio, 1 - carCfg.frontWeightRatio];
+      const budget = s.wheelLoads.reduce((sum, load, i) => sum + tyreCfg.mu * load *
+        Math.pow(Math.max(load, 60) / (carCfg.mass * carCfg.g * nominal[i] / 2), -(carCfg.loadSensitivity ?? 0.15)), 0);
+      frames.push({ lat: Math.abs(s.latAccel) / carCfg.g, long: Math.abs(s.longAccel) / carCfg.g,
+        utilisation: Math.hypot(s.latAccel * carCfg.mass, s.brakeFrontForce + s.brakeRearForce) / budget });
     }
     const tail = frames.slice(-30);
     const mean = (k) => tail.reduce((a, f) => a + f[k], 0) / tail.length;
-    const combined = Math.max(...tail.map((f) => Math.hypot(f.lat, f.long)));
+    const combined = Math.max(...frames.map(f => f.utilisation));
     const latG = Math.max(...frames.map((f) => f.lat));
     return { latG, longG: mean('long'), combined };
   };
@@ -1029,6 +1035,128 @@ test('brakes: over-braking mid-corner steals lateral grip (friction circle)', ()
   assert.ok(braking.latG < coasting.latG - 0.15,
     `braking must cost cornering grip: ${braking.latG.toFixed(2)} g vs ${coasting.latG.toFixed(2)} g coasting`);
   // And the two together must fit inside the tyre while the brakes are held on.
-  assert.ok(braking.combined < tyreCfg.mu,
-    `combined demand ${braking.combined.toFixed(2)} g must stay inside the ${tyreCfg.mu} g tyre`);
+  assert.ok(braking.combined <= 1 + 1e-9,
+    `combined tyre-force utilisation ${braking.combined.toFixed(3)} must stay inside the loaded tyre budget`);
+});
+
+
+const brakingInput = { steer: 0, throttle: 0, brake: 1, handbrake: false };
+
+function flatSurface(dist = 0, grade = 0) {
+  return { roadWidth: 12, nearest: (x, z) => ({ idx: 0, dist, side: dist,
+    pt: { x, z }, n: { x: 1, z: 0 }, t: { x: 0, z: -1 }, elevation: 0, grade }) };
+}
+
+function axleCapacity(s, cfg, tyre, axle) {
+  const fraction = axle === 0 ? cfg.frontWeightRatio : 1 - cfg.frontWeightRatio;
+  const nominal = cfg.mass * cfg.g * fraction / 2;
+  return s.wheelLoads.slice(axle * 2, axle * 2 + 2).reduce((sum, load) =>
+    sum + tyre.mu * load * Math.pow(Math.max(load, 60) / nominal, -(cfg.loadSensitivity ?? 0.15)), 0);
+}
+
+test('brakes: release clears hydraulic grip usage immediately', () => {
+  const s = createCarState(); s.vz = -30;
+  for (let i = 0; i < 30; i++) stepVehicle(s, brakingInput, DT, null, carCfg, tyreCfg);
+  assert.ok(s.brakeFrontUse > 0.5);
+  stepVehicle(s, { ...brakingInput, brake: 0 }, DT, null, carCfg, tyreCfg);
+  assert.equal(s.brakeFrontUse, 0);
+  assert.equal(s.brakeFrontForce, 0);
+  // Engine braking remains at the rear, but not a stale full-pedal utilisation.
+  assert.ok(s.brakeRearUse < 0.15);
+  stepVehicle(s, { ...brakingInput, brake: 0, throttle: 0.5 }, DT, null, carCfg, tyreCfg);
+  assert.equal(s.brakeRearUse, 0);
+});
+
+test('brakes: a held pedal stops and holds without selecting reverse', () => {
+  for (const v of [0.03, 1, 30, -10]) {
+    const s = createCarState(); s.vz = -v;
+    for (let i = 0; i < 1200; i++) {
+      const t = stepVehicle(s, brakingInput, DT, null, carCfg, tyreCfg);
+      assert.ok(t.vf * v >= -1e-10, `brake must not reverse velocity from ${v} m/s`);
+    }
+    assert.equal(Math.abs(s.vz), 0);
+    assert.equal(s.reverseDrive, false);
+    assert.ok(Math.abs(s.wheelLoads[0] + s.wheelLoads[1] - carCfg.mass * carCfg.g * carCfg.frontWeightRatio) < 1e-6,
+      'stopped car returns to static axle loads even with the pedal held');
+    assert.ok(s.brakeFrontForce + s.brakeRearForce < 1e-6, 'no fictitious braking force at rest on level ground');
+  }
+});
+
+test('brakes: reverse needs a fresh press after stopping and remains usable', () => {
+  const s = createCarState(); s.vz = -10;
+  for (let i = 0; i < 240; i++) stepVehicle(s, brakingInput, DT, null, carCfg, tyreCfg);
+  assert.equal(Math.abs(s.vz), 0);
+  stepVehicle(s, { ...brakingInput, brake: 0 }, DT, null, carCfg, tyreCfg);
+  for (let i = 0; i < 120; i++) stepVehicle(s, brakingInput, DT, null, carCfg, tyreCfg);
+  assert.equal(s.reverseDrive, true);
+  assert.ok(s.vz > 1, 'a deliberate second press drives backwards beyond the old 0.5 m/s cutout');
+});
+
+test('brakes: grass grip applies on the first off-track step', () => {
+  const dry = createCarState(), grass = createCarState(); dry.vz = grass.vz = -30;
+  stepVehicle(dry, brakingInput, DT, flatSurface(), carCfg, tyreCfg);
+  stepVehicle(grass, brakingInput, DT, flatSurface(6.5), carCfg, tyreCfg);
+  assert.equal(grass.offTrack, true);
+  assert.ok(Math.abs(grass.longAccel) < Math.abs(dry.longAccel) * 0.6);
+  const grassTyre = { ...tyreCfg, mu: tyreCfg.offTrackMu };
+  assert.ok(grass.brakeFrontForce <= axleCapacity(grass, carCfg, grassTyre, 0) * 0.98 + 1e-6);
+  assert.ok(grass.brakeRearForce <= axleCapacity(grass, carCfg, grassTyre, 1) * 0.98 + 1e-6);
+});
+
+test('brakes: fixed hydraulic bias and light-pedal demand match the configuration', () => {
+  const cfg = { ...carCfg, brakeBiasFront: 0.63 };
+  const s = createCarState(); s.vz = -25;
+  // Nonzero throttle suppresses engine braking, without enough torque to cancel
+  // the rear service brake. The front force remains directly measurable.
+  stepVehicle(s, { ...brakingInput, throttle: 0.06, brake: 0.2 }, DT, null, cfg, tyreCfg);
+  assert.equal(s.brakeFrontShare, 0.63);
+  assert.ok(Math.abs(s.brakeFrontForce - 0.2 * cfg.brakeDemandG * cfg.mass * cfg.g * 0.63) < 1e-6);
+});
+
+test('brakes: transient tyre forces obey each axle friction ellipse on every step', () => {
+  for (const speed of [12, 30, 60]) {
+    const s = createCarState(); s.vz = -speed;
+    for (let i = 0; i < 90; i++) stepVehicle(s, { ...brakingInput, brake: 0, steer: 0.8 }, DT, null, carCfg, tyreCfg);
+    for (let i = 0; i < 60; i++) {
+      const tel = stepVehicle(s, { ...brakingInput, steer: 0.8, brake: i < 20 ? 1 : 0.3 }, DT, null, carCfg, tyreCfg);
+      for (const axle of [0, 1]) {
+        const cap = axleCapacity(s, carCfg, tyreCfg, axle);
+        const fx = axle === 0 ? s.brakeFrontForce : s.brakeRearForce;
+        const fy = axle === 0 ? tel.FyF : tel.FyR;
+        assert.ok(Math.hypot(fx / (cap * 0.98), fy / cap) <= 1 + 1e-9,
+          `speed ${speed}, frame ${i}, axle ${axle}: no transient grip overspend`);
+      }
+    }
+  }
+});
+
+test('brakes: holding on a slope works in either orientation, weak braking can still roll', () => {
+  for (const heading of [0, Math.PI]) {
+    const s = createCarState(0, 0, heading);
+    s.brakeWasDown = true; // already held: do not deliberately select reverse
+    for (let i = 0; i < 240; i++) stepVehicle(s, brakingInput, DT, flatSurface(0, 0.15), carCfg, tyreCfg);
+    assert.ok(Math.hypot(s.vx, s.vz) < 1e-9);
+  }
+  const weak = createCarState(); weak.brakeWasDown = true;
+  for (let i = 0; i < 120; i++) stepVehicle(weak, { ...brakingInput, brake: 0.01 }, DT, flatSurface(0, 0.15), carCfg, tyreCfg);
+  assert.ok(weak.vz > 0.5, 'insufficient pedal pressure must not magically hold a hill');
+});
+
+
+test('brakes: straight stopping distance is consistent across physics timesteps', () => {
+  for (const dist of [0, 6.5]) {
+    const results = [];
+    for (const hz of [60, 120, 240]) {
+      const s = createCarState(); s.vz = -100 / 3.6;
+      let time = 0;
+      while (Math.abs(s.vz) > 1e-6 && time < 12) {
+        stepVehicle(s, brakingInput, 1 / hz, flatSurface(dist), carCfg, tyreCfg);
+        time += 1 / hz;
+      }
+      assert.ok(time < 12, 'brakes must reach a complete stop');
+      results.push({ distance: -s.z, time });
+    }
+    assert.ok(Math.max(...results.map(r => r.distance)) - Math.min(...results.map(r => r.distance)) < 0.5);
+    assert.ok(Math.max(...results.map(r => r.time)) - Math.min(...results.map(r => r.time)) < 0.03);
+  }
 });

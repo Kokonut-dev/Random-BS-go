@@ -5,12 +5,14 @@ A playable **Gran Turismo 7-style time-trial slice** that runs entirely in the b
 
 **Run it:** `npm start` → `http://localhost:8000` (binds `0.0.0.0`, so the Arena live
 preview works too; no build step, no CDN — Three.js is vendored in `vendor/three/`).
-**Test it:** `npm test` → 22 headless tests, no browser or GPU required.
+**Test it:** `npm test` → headless regression tests, no browser or GPU required.
 
 Controls: **W A S D** drive (hold **W + S** to sit on the 2,800 rpm launch-control bite
 point, release **S** to launch), **Space** handbrake/drift, **C** camera, **R** reset,
 **V** reset camera, **RMB drag** orbit, **F1** debug telemetry, **F2** track debugger,
 **M** mute, **P** pause. Touch controls on coarse-pointer devices.
+**S / ↓** brakes and holds at a stop; release it and press again at rest to reverse.
+**W / ↑** exits reverse and accelerates forwards.
 
 The full plan, milestone exit criteria and the M0 bug log live in [ROADMAP.md](ROADMAP.md).
 

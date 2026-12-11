@@ -4,7 +4,36 @@
 > **Was (your report):** track reads as a circle, car won't move, camera awkward. That reset us to Phase 0.
 > **Target (your picks):** “as close to PS5 GT7 as browser can do” + “full game loop now” on desktop/keyboard.
 >
-> **Run it:** `npm start` → `http://localhost:8000` · **Test it:** `npm test` (22 tests, no browser needed).
+> **Run it:** `npm start` → `http://localhost:8000` · **Test it:** `npm test` (headless regression suite, no browser needed).
+
+---
+
+## Track and braking follow-up
+
+Fixed and verified sequentially: track geometry first, then braking.
+
+- **Track:** replaced the full-width red underlay with edge-only shoulders sharing
+  the asphalt boundary. The centre paint now shares the asphalt tessellation, so
+  differently triangulated layers cannot cross on graded bends. Start-line paint
+  and apex kerbs follow the grade; braking boards, tyre stacks and F2 overlays
+  follow local elevation. Corrected the gantry poles' double-rotated positions.
+  Geometry/raycast regressions check the whole lap and both actual ground layers,
+  not only the ground-height helper. The existing lowered flat ground is retained;
+  this is not a new terrain system.
+- **Brakes:** one force/load solve now uses the actual transient per-wheel loads,
+  load sensitivity and current surface grip. Front bias is a fixed hydraulic
+  fraction (default 74%, replacing the old 55% input to an adaptive split).
+  Engine braking uses the rear tyre budget. Friction-ellipse limits apply after
+  relaxation and slide recovery as well as to the steady-state forces.
+  Release clears hydraulic usage; static friction stops and holds without reverse
+  thrust or fictitious braking weight transfer. Reverse still uses S, but requires
+  a fresh press at rest after stopping. Slope gravity is projected onto car heading.
+- **Validation:** regression coverage includes first-frame grass braking, release,
+  forward/reverse stops, deliberate reverse selection, hydraulic bias, hill holding,
+  per-axle transient force budgets and timestep consistency. At 120 Hz, straight,
+  level 100–0 km/h checks on the default medium tyre give approximately **2.23 s /
+  30.8 m on asphalt** and **6.73 s / 92.0 m on grass**. These are model results,
+  not claims of measured real-car fidelity. GPU visual validation remains manual.
 
 ---
 
