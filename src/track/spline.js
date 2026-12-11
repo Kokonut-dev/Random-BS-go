@@ -67,6 +67,44 @@ function buildTrack(trackCfg) {
   }
   const segLen = length / samples;
 
+  // --- Elevation -------------------------------------------------------------------
+  // Author the height profile as (lap fraction, metres) reference points and interpolate
+  // with a cosine ease so gradients arrive and leave smoothly -- a linear ramp would put a
+  // step in the grade at every reference point, which a car feels as a jolt.
+  //
+  // Heights are relative to the start/finish line. The circuit climbs about 55 m in total,
+  // low at the Andretti hairpin and high at the Turn 8 crest, then drops ~18 m blind
+  // through the Corkscrew.
+  const elevRef = (trackCfg.elevation || []).slice().sort((a, b) => a[0] - b[0]);
+  function heightAtFraction(f) {
+    if (elevRef.length < 2) return 0;
+    f = ((f % 1) + 1) % 1;
+    for (let i = 0; i < elevRef.length - 1; i++) {
+      const [f0, h0] = elevRef[i], [f1, h1] = elevRef[i + 1];
+      if (f >= f0 && f <= f1) {
+        const u = (f1 - f0) > 1e-9 ? (f - f0) / (f1 - f0) : 0;
+        return h0 + (h1 - h0) * (0.5 - 0.5 * Math.cos(Math.PI * u));
+      }
+    }
+    // before the first or after the last reference: hold, wrapping the ends together
+    const last = elevRef[elevRef.length - 1], first = elevRef[0];
+    if (f > last[0]) {
+      const span = (1 - last[0]) + first[0];
+      const u = span > 1e-9 ? (f - last[0]) / span : 0;
+      return last[1] + (first[1] - last[1]) * (0.5 - 0.5 * Math.cos(Math.PI * u));
+    }
+    return first[1];
+  }
+  const elev = new Array(samples);
+  for (let i = 0; i < samples; i++) elev[i] = heightAtFraction(i / samples);
+  // Grade along the direction of travel, as a fraction (0.05 = 5% uphill).
+  const grade = new Array(samples);
+  for (let i = 0; i < samples; i++) {
+    grade[i] = (elev[(i + 1) % samples] - elev[i]) / (segLen || 1e-9);
+  }
+  let elevMin = Infinity, elevMax = -Infinity;
+  for (const h of elev) { if (h < elevMin) elevMin = h; if (h > elevMax) elevMax = h; }
+
   // True distance to the centreline, not to the nearest SAMPLE.
   //
   // Measuring to sample points looks equivalent but is not: the samples are discrete, so a
@@ -112,6 +150,8 @@ function buildTrack(trackCfg) {
           t: { x: tx, z: tz },
           curvature: curv[j] + (curv[(j + 1) % samples] - curv[j]) * f,
           signedCurvature: signedCurv[j] + (signedCurv[(j + 1) % samples] - signedCurv[j]) * f,
+          elevation: elev[j] + (elev[(j + 1) % samples] - elev[j]) * f,
+          grade: grade[j] + (grade[(j + 1) % samples] - grade[j]) * f,
         };
       }
     }
@@ -129,9 +169,11 @@ function buildTrack(trackCfg) {
       side: dx * normals[best].x + dz * normals[best].z,
       pt: pts[best], n: normals[best], t: tangents[best],
       curvature: curv[best], signedCurvature: signedCurv[best],
+      elevation: elev[best], grade: grade[best],
     };
   }
-  return { ctrl, pts, tangents, normals, curv, signedCurv, samples, roadWidth, length, segLen, nearest, nearestFull };
+  return { ctrl, pts, tangents, normals, curv, signedCurv, samples, roadWidth, length, segLen,
+           elev, grade, elevMin, elevMax, heightAtFraction, nearest, nearestFull };
 }
 
 function segIntersect(a, b, c, d) {

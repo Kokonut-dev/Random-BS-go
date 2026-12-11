@@ -86,7 +86,9 @@ class ChaseCamera {
       const ox = bx * cosY - bz * sinY, oz = bx * sinY + bz * cosY;
       const dist = 9.0 - this.orbitPitch * 2.0;
       const height = clamp(3.55 + this.orbitPitch * 4.0, 1.4, 8.0);
-      tx = state.x + ox * dist; ty = height; tz = state.z + oz * dist;
+      // Follow the hill: the camera rides above the car's own altitude, not above sea level.
+      const g0 = state.y ?? 0;
+      tx = state.x + ox * dist; ty = g0 + height; tz = state.z + oz * dist;
       // Look-ahead: 0.6 s of travel, biased toward the inside of the upcoming corner.
       // track.signedCurv is positive for a LEFT turn, so the inside edge is toward
       // the driver's left, so we step along driver-right with a NEGATIVE amount.
@@ -103,17 +105,17 @@ class ChaseCamera {
         latOffset = inside * clamp(Math.abs(track.signedCurv[aheadIdx]) * 55, 0, 2.8);
       }
       lx = state.x + fwdX * lookDist + rightX * latOffset;
-      ly = 1.15; lz = state.z + fwdZ * lookDist + rightZ * latOffset;
+      ly = (state.y ?? 0) + 1.15; lz = state.z + fwdZ * lookDist + rightZ * latOffset;
       // Critically damped (c = 2*sqrt(k)). The old 28/12 pair was under-damped, so the
       // rig visibly sagged backwards on every acceleration and overshot on braking.
       this.posSpring.k = 46; this.posSpring.c = 2 * Math.sqrt(46);
     } else if (this.mode === 1) {
-      tx = state.x + fwdX * 0.35; ty = 1.08; tz = state.z + fwdZ * 0.35;
-      lx = state.x + fwdX * 22; ly = 0.85; lz = state.z + fwdZ * 22;
+      tx = state.x + fwdX * 0.35; ty = (state.y ?? 0) + 1.08; tz = state.z + fwdZ * 0.35;
+      lx = state.x + fwdX * 22; ly = (state.y ?? 0) + 0.85; lz = state.z + fwdZ * 22;
       this.posSpring.k = 140; this.posSpring.c = 22;
     } else {
-      tx = state.x - fwdX * 0.35; ty = 1.32; tz = state.z - fwdZ * 0.35;
-      lx = state.x + fwdX * 24; ly = 1.0; lz = state.z + fwdZ * 24;
+      tx = state.x - fwdX * 0.35; ty = (state.y ?? 0) + 1.32; tz = state.z - fwdZ * 0.35;
+      lx = state.x + fwdX * 24; ly = (state.y ?? 0) + 1.0; lz = state.z + fwdZ * 24;
       this.posSpring.k = 140; this.posSpring.c = 22;
     }
 

@@ -92,8 +92,14 @@ function render(alpha) {
     if ($('debugHud').style.display !== 'none') updateDebugHUD(lastTel, loop.fps, chaseCam.mode, validation);
     drawMinimap(track, state);
     // Car visuals
-    carRig.car.position.set(state.x, 0, state.z);
+    // Sit the car on the surface and pitch it with the grade. Pitch is applied to the outer
+    // group so the body-roll node keeps its own rotation.
+    carRig.car.position.set(state.x, state.y ?? 0, state.z);
     carRig.car.rotation.y = state.heading;
+    // Pitch the whole car with the grade so it climbs the hill nose-up instead of driving
+    // through it. The body-roll node below keeps its own rotation, so roll and pitch do not
+    // fight over the same euler channel.
+    carRig.car.rotation.x = -(state.pitch ?? 0);
     const speedFactor = Math.min(1, Math.abs(lastTel.vf) / 30);
     // Body roll: in a right-hand turn (+steer, negative yaw rate in this frame) the car
     // leans onto its OUTER, left side. Roll is about +Z, so a right turn needs a

@@ -13,6 +13,7 @@ function createCarState(x = 0, z = 0, heading = 0) {
   return {
     x, z, vx: 0, vz: 0, heading, yawRate: 0, steer: 0,
     rpm: 1050, gear: 1, clutchEngagement: 1, launchHold: false,
+    y: 0, pitch: 0,
     shiftCooldown: 0, longAccel: 0, latAccel: 0,
     drift: false, driftScore: 0, offTrack: false, nearestIdx: 0,
     // Per-wheel vertical loads (FL, FR, RL, RR). Kept on the state so the renderer and
@@ -638,6 +639,20 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   // Steering also could not fix it, which is why every previous attempt (more lock,
   // different tyre curves, yaw dampers) failed: the front tyre simply hit its peak
   // trying to fight a demand that was twice what physics requires.
+  // Gravity along the track surface. On a climb the car loses speed, on a descent it
+  // gains -- this is most of what makes the Corkscrew feel like the Corkscrew, and without
+  // it a 55 m elevation profile is decoration painted on flat ground.
+  //
+  // gradeFwd is the tangent component of the gradient, already signed along the direction
+  // of travel. Small-angle: the along-surface component is g * grade, and the normal
+  // component (g * grade^2) is negligible below ~20% grade, so the tyres keep their full
+  // load. Anything steeper than a ramp is clamped, because the tyres do not unload in this
+  // model and an unbounded term would quietly become free speed.
+  if (near && typeof near.grade === 'number') {
+    const g = carCfg.gravity ?? 9.81;
+    const gradeFwd = Math.max(-0.22, Math.min(0.22, near.grade));
+    netLong -= carCfg.mass * g * gradeFwd;
+  }
   vf += (netLong / carCfg.mass) * dt;
   vl += (latForceTotal / carCfg.mass) * dt;
 
@@ -706,11 +721,23 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
   state.x += state.vx * dt;
   state.z += state.vz * dt;
 
+  // Ride height and pitch follow the surface, so the car sits ON the hill rather than
+  // through it. Kept on state (not just telemetry) because the renderer reads it directly.
+  if (near) {
+    state.y = near.elevation ?? 0;
+    // nose-up is positive: a climb (grade > 0) lifts the nose
+    state.pitch = Math.atan(Math.max(-0.22, Math.min(0.22, near.grade ?? 0)));
+  } else {
+    state.y = 0;
+    state.pitch = 0;
+  }
+
   return {
     vf, vl, alphaF, alphaR, FyF, FyR, frontLoad, rearLoad,
     wheelLoads: state.wheelLoads,
     latAccel: state.latAccel, longAccel: state.longAccel,
     onTrackDist, side: near ? near.side : 0, idx: near ? near.idx : 0,
+    elevation: state.y, pitch: state.pitch, grade: near ? near.grade : 0,
     rpm: state.rpm, gear: state.gear, launchHold, clutchEngagement: state.clutchEngagement,
     yawRate: state.yawRate, steer: state.steer, events,
   };

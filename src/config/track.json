@@ -185,5 +185,52 @@
       "name": "Turn 11"
     }
   ],
-  "note": "WeatherTech Raceway Laguna Seca, 3.602 km, counter-clockwise, eleven turns. The planform is traced from the circuit map and fitted so the lap measures the real 3.602 km with the circuit wider than it is deep, as it is on the ground. Corner RADII are deliberately opened up from the published figures (the real T8 is 10.7 m and T11 13.7 m) because this road model cannot hold a 10 m radius at racing speed; the tightest corner here is 39.5 m. The published radii still set the PROPORTIONS between corners, which is what makes the lap read as Laguna Seca. Elevation is authored per corner and applied by the slope model in vehicle.js."
+  "note": "WeatherTech Raceway Laguna Seca, 3.602 km, counter-clockwise, eleven turns. The planform is traced from the circuit map and fitted so the lap measures the real 3.602 km with the circuit wider than it is deep, as it is on the ground. Corner RADII are deliberately opened up from the published figures (the real T8 is 10.7 m and T11 13.7 m) because this road model cannot hold a 10 m radius at racing speed; the tightest corner here is 39.5 m. The published radii still set the PROPORTIONS between corners, which is what makes the lap read as Laguna Seca. Elevation is authored per corner and applied by the slope model in vehicle.js.",
+  "elevation": [
+    [
+      0,
+      0
+    ],
+    [
+      0.13,
+      -8
+    ],
+    [
+      0.22,
+      -13
+    ],
+    [
+      0.33,
+      -3
+    ],
+    [
+      0.44,
+      8
+    ],
+    [
+      0.55,
+      22
+    ],
+    [
+      0.66,
+      33
+    ],
+    [
+      0.76,
+      42
+    ],
+    [
+      0.83,
+      24
+    ],
+    [
+      0.92,
+      8
+    ],
+    [
+      1,
+      0
+    ]
+  ],
+  "elevation_note": "Height profile as (lap fraction, metres), relative to the start/finish line, interpolated with a cosine ease so gradients arrive smoothly. 55 m of change, which is the real figure: low at the Andretti hairpin, climbing through Turn 5 and Turn 6 to the Turn 8 crest, then the Corkscrew plunge (about 18.5 m over 288 m) and the descent home. vehicle.js applies the grade as gravity along the slope, so the climb genuinely costs speed and the drop genuinely gives it; without that, elevation is just decoration."
 }

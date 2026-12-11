@@ -52,3 +52,28 @@ test('nearest: start point resolves to idx 0, lateral offset gives signed side',
   const off = track.nearest(p0.x + n.x * 3, p0.z + n.z * 3, 0);
   assert.ok(off.side > 2.5 && off.side < 3.5, `side ${off.side.toFixed(1)}`);
 });
+
+test('elevation: the circuit climbs 55 m and the Corkscrew drops blind', () => {
+  // Laguna Seca's elevation is not decoration -- the Corkscrew is the whole reason the
+  // circuit is famous. The profile is authored as reference points and eased, so these
+  // figures are what the model actually produces, not what the file asks for.
+  assert.ok(track.elev, 'track must expose an elevation profile');
+  const range = track.elevMax - track.elevMin;
+  assert.ok(Math.abs(range - 55) < 3, `total elevation change ${range.toFixed(1)} m should be ~55 m`);
+
+  // The crest is at Turn 8 and the plunge follows it: find the steepest descent and check
+  // it is both steep and in the right part of the lap.
+  let steepest = 0, at = 0;
+  for (let i = 0; i < track.samples; i++) {
+    const f = i / track.samples;
+    const g = track.grade[i];
+    if (f > 0.72 && f < 0.86 && -g > steepest) { steepest = -g; at = f; }
+  }
+  assert.ok(steepest > 0.08 && steepest < 0.22,
+    `Corkscrew descent should be 8-22%, got ${(steepest * 100).toFixed(1)}%`);
+  // And the drop from the crest into Rainey Curve should be a real plunge, not a slope.
+  const crest = Math.round(0.76 * track.samples);
+  const bottom = Math.round(0.84 * track.samples);
+  const drop = track.elev[crest] - track.elev[bottom];
+  assert.ok(drop > 12 && drop < 26, `Corkscrew drop ${drop.toFixed(1)} m should be ~18 m`);
+});
