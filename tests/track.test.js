@@ -12,8 +12,30 @@ test('track validation passes (no self-intersection, no ROAD_W overlap)', () => 
   assert.equal(validation.ok, true);
 });
 
-test('track length is a lap-able club circuit (800-1100 m in M0)', () => {
-  assert.ok(validation.length > 800 && validation.length < 1100, `length ${validation.length.toFixed(0)}m`);
+test('track is a full-scale circuit, not a debug loop', () => {
+  // The M0 debug layout was an 880 m club loop. Real circuits are kilometres long; this is
+  // Laguna Seca at its published 3.602 km, and the tolerance is tight because the length is
+  // the one figure everybody agrees on.
+  assert.ok(Math.abs(validation.length - 3602) < 10,
+    `length ${validation.length.toFixed(0)}m should be 3602 m (Laguna Seca)`);
+});
+
+test('track runs counter-clockwise, like the real circuit', () => {
+  // Getting this backwards is easy and silent: the car drives fine, but it is not Laguna
+  // Seca, every corner name is on the wrong side and the elevation profile runs the wrong
+  // way. Laguna Seca runs counter-clockwise, so the heading must increase (turn left) more
+  // often than it decreases.
+  let left = 0, right = 0;
+  for (let i = 0; i < track.samples; i++) {
+    const a = Math.atan2(-track.tangents[i].x, -track.tangents[i].z);
+    const b = Math.atan2(-track.tangents[(i + 1) % track.samples].x, -track.tangents[(i + 1) % track.samples].z);
+    let d = b - a;
+    while (d > Math.PI) d -= 2 * Math.PI;
+    while (d < -Math.PI) d += 2 * Math.PI;
+    if (d > 0) left++; else if (d < 0) right++;
+  }
+  assert.ok(left > right * 1.5,
+    `lap must run counter-clockwise (turning left ${left} steps vs right ${right})`);
 });
 
 test('track is not a circle: radii vary, curvature has a hairpin', () => {

@@ -1,70 +1,189 @@
 {
-  "name": "APEX Club Circuit (M0 debug layout)",
+  "name": "WeatherTech Raceway Laguna Seca",
   "roadWidth": 12.2,
-  "samples": 900,
+  "samples": 1400,
   "tension": 0.5,
   "controlPoints": [
     [
-      0,
-      -145
+      45.3,
+      327.3
     ],
     [
-      80,
-      -145
+      226.6,
+      303.7
     ],
     [
-      135,
-      -118
+      407.9,
+      256.6
     ],
     [
-      150,
-      -65
+      489.4,
+      185.9
     ],
     [
-      142,
+      516.7,
+      91.6
+    ],
+    [
+      507.5,
+      -2.7
+    ],
+    [
+      444.1,
+      -97
+    ],
+    [
+      435.1,
+      -178.5
+    ],
+    [
+      389.7,
+      -261.9
+    ],
+    [
+      281,
+      -343.4
+    ],
+    [
+      136,
+      -390.6
+    ],
+    [
+      -63.4,
+      -397.8
+    ],
+    [
+      -253.8,
+      -379.7
+    ],
+    [
+      -335.3,
+      -350.8
+    ],
+    [
+      -398.8,
+      -296.4
+    ],
+    [
+      -435.1,
+      -261.9
+    ],
+    [
+      -443.7,
+      -204.3
+    ],
+    [
+      -417,
+      -155
+    ],
+    [
+      -371.6,
+      -84.3
+    ],
+    [
+      -308.2,
+      -8.1
+    ],
+    [
+      -190.4,
       10
     ],
     [
-      110,
-      68
+      -45.3,
+      26.4
     ],
     [
-      45,
-      106
+      136,
+      57.1
     ],
     [
-      -20,
-      112
+      202.8,
+      120.9
     ],
     [
-      -80,
-      95
+      181.2,
+      185.9
     ],
     [
-      -125,
-      52
+      99.7,
+      238.4
+    ],
+    [
+      -45.3,
+      204
+    ],
+    [
+      -154.1,
+      209.4
+    ],
+    [
+      -233.4,
+      237.1
+    ],
+    [
+      -251.7,
+      278.5
+    ],
+    [
+      -221.1,
+      317.4
     ],
     [
       -136,
-      -10
-    ],
-    [
-      -120,
-      -68
-    ],
-    [
-      -70,
-      -118
-    ],
-    [
-      -40,
-      -141
+      345.3
     ]
   ],
   "sectors": [
     0,
-    300,
-    600
+    466,
+    933
   ],
-  "note": "M0 layout, seam corrected. The old final control point [-12,-135] sat only 15.6 m from [0,-145] between ~80 m gaps, so the Catmull-Rom overshoot put a 2 m-radius kink in the lap seam -- undrivable at any speed. Spacing the last point out removes it: min radius is now 40 m. M1 replaces this with a Fuji-inspired 4.0 km circuit."
+  "corners": [
+    {
+      "t": 2,
+      "name": "Turn 1",
+      "note": "blind, fast, taken flat"
+    },
+    {
+      "t": 2,
+      "name": "Turn 2 Andretti Hairpin"
+    },
+    {
+      "t": 2,
+      "name": "Turn 3"
+    },
+    {
+      "t": 3,
+      "name": "Turn 4"
+    },
+    {
+      "t": 3,
+      "name": "Turn 5"
+    },
+    {
+      "t": 3,
+      "name": "Turn 6"
+    },
+    {
+      "t": 3,
+      "name": "Turn 7"
+    },
+    {
+      "t": 4,
+      "name": "Turn 8/8A Corkscrew"
+    },
+    {
+      "t": 5,
+      "name": "Turn 9 Rainey Curve"
+    },
+    {
+      "t": 5,
+      "name": "Turn 10"
+    },
+    {
+      "t": 6,
+      "name": "Turn 11"
+    }
+  ],
+  "note": "WeatherTech Raceway Laguna Seca, 3.602 km, counter-clockwise, eleven turns. The planform is traced from the circuit map and fitted so the lap measures the real 3.602 km with the circuit wider than it is deep, as it is on the ground. Corner RADII are deliberately opened up from the published figures (the real T8 is 10.7 m and T11 13.7 m) because this road model cannot hold a 10 m radius at racing speed; the tightest corner here is 39.5 m. The published radii still set the PROPORTIONS between corners, which is what makes the lap read as Laguna Seca. Elevation is authored per corner and applied by the slope model in vehicle.js."
 }

@@ -67,6 +67,15 @@ function buildTrack(trackCfg) {
   }
   const segLen = length / samples;
 
+  // True distance to the centreline, not to the nearest SAMPLE.
+  //
+  // Measuring to sample points looks equivalent but is not: the samples are discrete, so a
+  // car sitting between two of them is reported as further from the road than it is. The
+  // error is worst at the midpoint between samples and scales with sample spacing -- on the
+  // original 880 m debug loop the spacing was 0.98 m so it hid, but on a real 3.6 km circuit
+  // (spacing 2.57 m at 1400 samples) a car INSIDE the 12.2 m road measured 8.0 m off
+  // centre and the barrier code scrubbed it every frame, pinning it at 0.3 m/s. Projecting
+  // onto the segment removes the error entirely, whatever the sampling.
   function nearest(x, z, lastIdx, window = 40) {
     let best = lastIdx, bd = Infinity;
     for (let k = -window; k <= window; k++) {
@@ -74,13 +83,39 @@ function buildTrack(trackCfg) {
       const dx = pts[i].x - x, dz = pts[i].z - z, d = dx * dx + dz * dz;
       if (d < bd) { bd = d; best = i; }
     }
-    const dx = x - pts[best].x, dz = z - pts[best].z;
-    return {
-      idx: best, dist: Math.sqrt(bd),
-      side: dx * normals[best].x + dz * normals[best].z,
-      pt: pts[best], n: normals[best], t: tangents[best],
-      curvature: curv[best], signedCurvature: signedCurv[best],
-    };
+    // Refine against the two segments touching the best sample, keeping whichever
+    // projection lands closer.
+    let out = null;
+    for (const j of [(best - 1 + samples) % samples, best]) {
+      const a = pts[j], b = pts[(j + 1) % samples];
+      const ex = b.x - a.x, ez = b.z - a.z;
+      const len2 = ex * ex + ez * ez;
+      let f = len2 > 0 ? ((x - a.x) * ex + (z - a.z) * ez) / len2 : 0;
+      f = Math.max(0, Math.min(1, f));
+      const px = a.x + ex * f, pz = a.z + ez * f;
+      const d = Math.hypot(x - px, z - pz);
+      if (!out || d < out.dist) {
+        // Interpolate direction/corner data along the segment so the barrier and the
+        // off-track test use the frame at the car's actual position.
+        const an = normals[j], bn = normals[(j + 1) % samples];
+        const at = tangents[j], bt = tangents[(j + 1) % samples];
+        let nx = an.x + (bn.x - an.x) * f, nz = an.z + (bn.z - an.z) * f;
+        const nl = Math.hypot(nx, nz) || 1; nx /= nl; nz /= nl;
+        let tx = at.x + (bt.x - at.x) * f, tz = at.z + (bt.z - at.z) * f;
+        const tl = Math.hypot(tx, tz) || 1; tx /= tl; tz /= tl;
+        out = {
+          idx: f < 0.5 ? j : (j + 1) % samples,
+          dist: d,
+          side: (x - px) * nx + (z - pz) * nz,
+          pt: { x: px, z: pz },
+          n: { x: nx, z: nz },
+          t: { x: tx, z: tz },
+          curvature: curv[j] + (curv[(j + 1) % samples] - curv[j]) * f,
+          signedCurvature: signedCurv[j] + (signedCurv[(j + 1) % samples] - signedCurv[j]) * f,
+        };
+      }
+    }
+    return out;
   }
   function nearestFull(x, z) {
     let best = 0, bd = Infinity;

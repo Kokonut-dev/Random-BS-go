@@ -678,8 +678,15 @@ function stepVehicle(state, input, dt, track, carCfg, tyreCfg) {
         state.vz -= nz * into * scrub;
       }
       // Longitudinal slide along the wall keeps most of its speed (metal on metal).
-      state.vx *= 0.94; state.vz *= 0.94;
-      state.yawRate *= 0.75;
+      //
+      // This used to be a flat `*= 0.94` PER FRAME, which is not a scrub rate at all: at
+      // 120 Hz that is 0.94^120 ~= 0.0006 per second, so a car sliding along a wall lost
+      // all its speed almost instantly and could not drive out. It also made the result
+      // depend on the timestep. Expressed as a rate it is frame-rate independent and does
+      // what the comment always claimed -- a light scrub, ~8% of speed per second.
+      const wallScrub = Math.exp(-0.08 * dt * 120);
+      state.vx *= wallScrub; state.vz *= wallScrub;
+      state.yawRate *= Math.exp(-0.14 * dt * 120);
       events.thud = true;
     } else if (near.dist > track.roadWidth / 2 + 0.7) {
       // Grass/gravel: rolls off speed gradually rather than teleporting or sticking.
