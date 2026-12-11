@@ -946,3 +946,89 @@ test('elevation: a climb costs speed and a descent gives it back', () => {
   // And the car's altitude must track the surface rather than staying at zero.
   assert.ok(Math.abs(climb.alt) > 1, `car must have real altitude, got ${climb.alt.toFixed(2)} m`);
 });
+
+test('brakes: the pedal uses the tyres, tyre-limited and no longer pedal-limited', () => {
+  // Regression for the original bug: brake force was a fixed 9800 N, i.e. 0.68 g on this
+  // car regardless of compound or condition, because it never consulted tyre capacity.
+  // The pedal must now be able to spend the grip the tyres actually have.
+  const stopFrom = (v0) => {
+    const s = createCarState(0, 0, 0);
+    s.vz = -v0;
+    let peak = 0, t = 0, dist = 0;
+    for (let i = 0; i < 120 * 40; i++) {
+      const before = Math.hypot(s.vx, s.vz);
+      stepVehicle(s, { steer: 0, throttle: 0, brake: 1, handbrake: false }, DT, null, carCfg, tyreCfg);
+      const after = Math.hypot(s.vx, s.vz);
+      dist += after * DT;
+      t += DT;
+      if (t > 0.3) peak = Math.max(peak, (before - after) / DT);
+      if (after < 0.6) break;
+    }
+    return { g: peak / carCfg.g, t, dist };
+  };
+
+  const fast = stopFrom(60);
+  const gLimit = tyreCfg.mu; // 1.42 g of available grip on the medium compound
+
+  // The old pedal-limited version peaked at 0.78 g. Demand is deliberately set a little
+  // under mu so a straight stop is not on the saturation edge, but it must be close.
+  assert.ok(fast.g > 1.25, `full pedal should use most of the tyre, peaked at ${fast.g.toFixed(2)} g`);
+  // ...and it can never exceed what the rubber can deliver.
+  assert.ok(fast.g < gLimit, `braking must stay tyre-limited, peaked at ${fast.g.toFixed(2)} g vs mu ${gLimit}`);
+  // 60 m/s used to need 250 m. Anything near that means the pedal limit came back.
+  assert.ok(fast.dist < 170, `stop from 60 m/s should be well under 170 m, got ${fast.dist.toFixed(0)} m`);
+
+  // A light pedal must still be progressive rather than all-or-nothing.
+  const s = createCarState(0, 0, 0);
+  s.vz = -30;
+  let half = 0;
+  for (let i = 0; i < 120 * 40; i++) {
+    const before = Math.hypot(s.vx, s.vz);
+    stepVehicle(s, { steer: 0, throttle: 0, brake: 0.5, handbrake: false }, DT, null, carCfg, tyreCfg);
+    const after = Math.hypot(s.vx, s.vz);
+    half = Math.max(half, (before - after) / DT);
+    if (after < 0.6) break;
+  }
+  assert.ok(half / carCfg.g > 0.4 && half / carCfg.g < 0.9,
+    `half pedal should give roughly half the deceleration, got ${(half / carCfg.g).toFixed(2)} g`);
+});
+
+test('brakes: over-braking mid-corner steals lateral grip (friction circle)', () => {
+  // A tyre has one force budget, not one per axis. Before the friction circle was added,
+  // this car produced 1.54 g of braking AND 1.49 g of cornering simultaneously -- 2.14 g
+  // from a 1.42 g tyre -- so standing on the brakes into a corner cost nothing.
+  const corner = (brake) => {
+    const s = createCarState(0, 0, 0);
+    s.vz = -45;
+    // Settle into a steady corner first, so the comparison is about the brakes and not
+    // about the transient of turning in.
+    for (let i = 0; i < 120 * 2; i++) {
+      stepVehicle(s, { steer: 0.35, throttle: 0, brake: 0, handbrake: false }, DT, null, carCfg, tyreCfg);
+    }
+    // Sample the STEADY state, not the peak. The peak of each axis on its own is not a
+    // combined force: the lateral force is still decaying from its pre-brake value while
+    // the brakes build, so max(lat) and max(long) land on different frames and adding them
+    // reports a force the tyres never actually produce together.
+    const frames = [];
+    for (let i = 0; i < 120; i++) {
+      stepVehicle(s, { steer: 0.35, throttle: 0, brake, handbrake: false }, DT, null, carCfg, tyreCfg);
+      frames.push({ lat: Math.abs(s.latAccel) / carCfg.g, long: Math.abs(s.longAccel) / carCfg.g });
+    }
+    const tail = frames.slice(-30);
+    const mean = (k) => tail.reduce((a, f) => a + f[k], 0) / tail.length;
+    const combined = Math.max(...tail.map((f) => Math.hypot(f.lat, f.long)));
+    const latG = Math.max(...frames.map((f) => f.lat));
+    return { latG, longG: mean('long'), combined };
+  };
+
+  const coasting = corner(0);
+  const braking = corner(1);
+
+  assert.ok(braking.longG > 1.0, `should actually be braking hard, got ${braking.longG.toFixed(2)} g`);
+  // The lateral loss is the punishment.
+  assert.ok(braking.latG < coasting.latG - 0.15,
+    `braking must cost cornering grip: ${braking.latG.toFixed(2)} g vs ${coasting.latG.toFixed(2)} g coasting`);
+  // And the two together must fit inside the tyre while the brakes are held on.
+  assert.ok(braking.combined < tyreCfg.mu,
+    `combined demand ${braking.combined.toFixed(2)} g must stay inside the ${tyreCfg.mu} g tyre`);
+});

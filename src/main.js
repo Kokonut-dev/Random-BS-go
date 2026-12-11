@@ -1,7 +1,7 @@
 // APEX GT — M0 boot + state machine (Menu -> Time Trial). Thin shell logic; systems live in src/*.
 
 import * as THREE from 'three';
-import { buildTrack, validateTrack } from './track/spline.js';
+import { buildTrack, validateTrack, groundHeightFor } from './track/spline.js';
 import { buildTrackMesh } from './track/mesh.js';
 import { createScene } from './rendering/scene.js';
 import { buildCar } from './rendering/car.js';
@@ -148,7 +148,10 @@ async function init() {
     else console.log(`Track OK: ${validation.length.toFixed(0)}m, minDist ${validation.minNonAdjacentDist.toFixed(1)}m`);
 
     const canvas = $('c');
-    ({ renderer, scene, camera, sun } = createScene(canvas));
+    // Sit the ground below the track's lowest point, not at y=0: the circuit drops 13 m
+    // below the start line and the old plane cut through the infield.
+    const groundY = groundHeightFor(track);
+    ({ renderer, scene, camera, sun } = createScene(groundY, canvas));
     ({ debugGroup } = buildTrackMesh(scene, track));
     carRig = buildCar(scene);
     state = createCarState();

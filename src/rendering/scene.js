@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
-function createScene(canvas) {
+function createScene(groundYIn, canvas) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.setSize(innerWidth, innerHeight);
@@ -72,13 +72,19 @@ function createScene(canvas) {
   }
 
   // Ground
+  //
+  // The ground has to be BELOW THE LOWEST POINT OF THE TRACK, not below y = 0. The circuit
+  // drops 13 m below the start/finish line at the Andretti hairpin, so a plane at y = -0.06
+  // cut straight through the infield and the car drove under the scenery for a third of the
+  // lap. `groundY` is passed in from the track's own elevation profile.
   {
+    const groundY = Number.isFinite(groundYIn) ? groundYIn : -0.06;
     const g = new THREE.Mesh(new THREE.PlaneGeometry(1500, 1500),
       new THREE.MeshStandardMaterial({ color: 0x4c7d3d, roughness: 1, metalness: 0 }));
-    g.rotation.x = -Math.PI / 2; g.position.y = -0.06; g.receiveShadow = true; scene.add(g);
+    g.rotation.x = -Math.PI / 2; g.position.y = groundY; g.receiveShadow = true; scene.add(g);
     const g2 = new THREE.Mesh(new THREE.PlaneGeometry(1500, 1500),
       new THREE.MeshStandardMaterial({ color: 0x5a8a4a, roughness: 1, metalness: 0, transparent: true, opacity: 0.28 }));
-    g2.rotation.x = -Math.PI / 2; g2.position.y = -0.02; scene.add(g2);
+    g2.rotation.x = -Math.PI / 2; g2.position.y = groundY + 0.04; scene.add(g2);
   }
 
   return { renderer, scene, camera, sun };

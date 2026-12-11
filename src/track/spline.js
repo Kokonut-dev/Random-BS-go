@@ -222,4 +222,16 @@ function validateTrack(track, roadWidth) {
   return { ok: errors.length === 0, errors, length: track.length, minNonAdjacentDist: minDist, radiiCv, curvMedian, curvMax };
 }
 
-export { buildTrack, validateTrack };
+// Ground plane height for a built track.
+//
+// Kept here, next to `elevMin`, because the two must never drift apart: the scene's ground
+// plane has to sit below the LOWEST point of the circuit or the road disappears into the
+// hillside. The Andretti hairpin runs 13 m below the start/finish line, and a plane fixed
+// near y = 0 cut straight through it -- the car spent a third of the lap driving under the
+// scenery. `margin` puts the plane just under the tarmac so there is no z-fighting where
+// the road is at its lowest.
+function groundHeightFor(track, margin = 1.2) {
+  return (track?.elevMin ?? 0) - margin;
+}
+
+export { buildTrack, validateTrack, groundHeightFor };

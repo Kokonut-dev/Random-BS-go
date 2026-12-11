@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { buildTrack, validateTrack } from '../src/track/spline.js';
+import { buildTrack, groundHeightFor, validateTrack } from '../src/track/spline.js';
 
 const trackCfg = JSON.parse(readFileSync(new URL('../src/config/track.json', import.meta.url)));
 const track = buildTrack(trackCfg);
@@ -76,4 +76,29 @@ test('elevation: the circuit climbs 55 m and the Corkscrew drops blind', () => {
   const bottom = Math.round(0.84 * track.samples);
   const drop = track.elev[crest] - track.elev[bottom];
   assert.ok(drop > 12 && drop < 26, `Corkscrew drop ${drop.toFixed(1)} m should be ~18 m`);
+});
+
+test('ground: the ground plane sits below the lowest point of the track', () => {
+  // The road must never pass under the ground. The circuit drops 13 m below the
+  // start/finish line at the Andretti hairpin, so a ground plane fixed near y = 0 (the
+  // original bug: -0.06) swallowed the infield and the car drove under the scenery for a
+  // third of the lap. This ties the plane to the track's own elevation profile instead.
+  assert.ok(track.elevMin < -5,
+    `this test is meaningless unless the circuit really does drop, elevMin ${track.elevMin}`);
+
+  const groundY = groundHeightFor(track);
+
+  // Below every sample of tarmac on the whole lap...
+  const lowest = track.pts.reduce((m, p) => Math.min(m, p.y ?? p.elev ?? 0), 0);
+  const min = Math.min(lowest, track.elevMin);
+  assert.ok(groundY < min,
+    `ground ${groundY.toFixed(2)} m must sit below the lowest tarmac ${min.toFixed(2)} m`);
+
+  // ...and not so far below that the car appears to float over a chasm.
+  assert.ok(min - groundY < 5,
+    `ground should be just under the road, gap ${(min - groundY).toFixed(2)} m`);
+
+  // The helper must be robust to a missing profile rather than emitting NaN, which would
+  // silently put the plane at an undefined height in the renderer.
+  assert.ok(Number.isFinite(groundHeightFor({})), 'must handle a track with no elevation data');
 });
